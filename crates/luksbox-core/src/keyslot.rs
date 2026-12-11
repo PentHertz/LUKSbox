@@ -138,6 +138,22 @@ pub fn derive_mvk_from_fido2(salt: &[u8; 32], hmac_secret: &[u8; 32]) -> MasterV
 }
 
 pub const SLOT_SIZE: usize = 512;
+
+/// Appended to a duress slot's AEAD AAD (see `Keyslot::new_duress_passphrase`).
+/// Domain separation: a slot sealed with it never opens as a real slot, and
+/// the reverse.
+const DURESS_AAD_SUFFIX: &[u8] = b"lbx:duress/v1";
+
+/// What a passphrase does to one `Passphrase` slot
+/// (`Keyslot::classify_passphrase`).
+pub enum PassphraseMatch {
+    /// A real slot, and the passphrase opens it: here is the MVK.
+    Unlocked(MasterVolumeKey),
+    /// A duress slot, and the passphrase opens it.
+    Duress,
+    /// The passphrase does not open this slot.
+    NoMatch,
+}
 /// Maximum FIDO2 credential ID byte length we accept FROM CALLERS into
 /// new slots. Bumped from 128 to 352 to accommodate authenticators
 /// that produce larger cred IDs than the typical YubiKey 64-byte case.
@@ -755,6 +771,20 @@ impl Keyslot {
         kdf_params: Argon2idParams,
         header_salt: &[u8; 32],
     ) -> Result<Self, Error> {
+        Self::new_passphrase_with_aad_suffix(suite, mvk, passphrase, kdf_params, header_salt, &[])
+    }
+
+    /// `new_passphrase` with `aad_suffix` appended to the AEAD AAD. Shared
+    /// by real slots (empty suffix) and duress slots, so both are built by
+    /// the same code and differ only inside the AEAD.
+    fn new_passphrase_with_aad_suffix(
+        suite: CipherSuite,
+        mvk: &MasterVolumeKey,
+        passphrase: &[u8],
+        kdf_params: Argon2idParams,
+        header_salt: &[u8; 32],
+        aad_suffix: &[u8],
+    ) -> Result<Self, Error> {
         let mut uuid = [0u8; 16];
         let mut kdf_salt = [0u8; 32];
         let mut aead_nonce = [0u8; 12];
@@ -781,7 +811,7 @@ impl Keyslot {
             fido2_hmac_salt: [0; 32],
         };
         let kek = derive_kek(passphrase, &kdf_salt, kdf_params)?;
-        slot.wrap_mvk(suite, &kek, mvk, header_salt)?;
+        slot.wrap_mvk_with_aad_suffix(suite, &kek, mvk, header_salt, aad_suffix)?;
         Ok(slot)
     }
 
@@ -1601,6 +1631,58 @@ impl Keyslot {
         self.unwrap_mvk(suite, &kek, header_salt)
     }
 
+    /// Create a duress keyslot: when its passphrase is entered, the vault
+    /// is destroyed instead of opened (see `Container::open`).
+    ///
+    /// On disk it is a `Passphrase` slot, byte for byte: same kind byte,
+    /// same Argon2id KEK, same AEAD over the same fields. Only two things
+    /// differ, and both are inside the AEAD: the sealed 32 bytes are random
+    /// (never the MVK, so this passphrase can never open the vault, not
+    /// even with a modified binary), and the AAD carries
+    /// `DURESS_AAD_SUFFIX`. Without the passphrase, a duress slot cannot
+    /// be told apart from a real one.
+    pub fn new_duress_passphrase(
+        suite: CipherSuite,
+        passphrase: &[u8],
+        kdf_params: Argon2idParams,
+        header_salt: &[u8; 32],
+    ) -> Result<Self, Error> {
+        let decoy = MasterVolumeKey::try_random().map_err(|e| Error::OsRng(e.to_string()))?;
+        Self::new_passphrase_with_aad_suffix(
+            suite,
+            &decoy,
+            passphrase,
+            kdf_params,
+            header_salt,
+            DURESS_AAD_SUFFIX,
+        )
+    }
+
+    /// Check `passphrase` against a `Passphrase` slot and say whether it
+    /// opens the slot as a real slot, as a duress slot, or not at all.
+    ///
+    /// One Argon2id run, then both AEAD opens, always, whatever the first
+    /// one returns: the work done does not depend on the slot being a real
+    /// or a duress slot, nor on the passphrase matching.
+    pub fn classify_passphrase(
+        &self,
+        suite: CipherSuite,
+        passphrase: &[u8],
+        header_salt: &[u8; 32],
+    ) -> Result<PassphraseMatch, Error> {
+        if self.kind != SlotKind::Passphrase {
+            return Err(Error::InvalidField);
+        }
+        let kek = derive_kek(passphrase, &self.kdf_salt, self.kdf_params)?;
+        let real = self.unwrap_mvk_with_aad_suffix(suite, &kek, header_salt, &[]);
+        let duress = self.unwrap_mvk_with_aad_suffix(suite, &kek, header_salt, DURESS_AAD_SUFFIX);
+        Ok(match (real, duress) {
+            (Ok(mvk), _) => PassphraseMatch::Unlocked(mvk),
+            (Err(_), Ok(_decoy)) => PassphraseMatch::Duress,
+            (Err(_), Err(_)) => PassphraseMatch::NoMatch,
+        })
+    }
+
     /// Build a hybrid passphrase + ML-KEM keyslot wrapping `mvk`. The
     /// caller is responsible for separately storing the Kyber public key
     /// and ciphertext in the `<vault>.lbx.hybrid` sidecar (this module
@@ -1934,7 +2016,21 @@ impl Keyslot {
         mvk: &MasterVolumeKey,
         header_salt: &[u8; 32],
     ) -> Result<(), Error> {
+        self.wrap_mvk_with_aad_suffix(suite, kek, mvk, header_salt, &[])
+    }
+
+    /// `wrap_mvk` with `aad_suffix` appended to the slot's AAD. An empty
+    /// suffix is exactly `wrap_mvk`; `DURESS_AAD_SUFFIX` seals a duress slot.
+    fn wrap_mvk_with_aad_suffix(
+        &mut self,
+        suite: CipherSuite,
+        kek: &KeyEncryptionKey,
+        mvk: &MasterVolumeKey,
+        header_salt: &[u8; 32],
+        aad_suffix: &[u8],
+    ) -> Result<(), Error> {
         let mut aad = self.build_aead_aad(header_salt);
+        aad.extend_from_slice(aad_suffix);
         let ct = aead::seal(
             suite,
             kek.as_bytes(),
@@ -1957,7 +2053,20 @@ impl Keyslot {
         kek: &KeyEncryptionKey,
         header_salt: &[u8; 32],
     ) -> Result<MasterVolumeKey, Error> {
+        self.unwrap_mvk_with_aad_suffix(suite, kek, header_salt, &[])
+    }
+
+    /// `unwrap_mvk` with `aad_suffix` appended to the slot's AAD, the
+    /// counterpart of `wrap_mvk_with_aad_suffix`.
+    fn unwrap_mvk_with_aad_suffix(
+        &self,
+        suite: CipherSuite,
+        kek: &KeyEncryptionKey,
+        header_salt: &[u8; 32],
+        aad_suffix: &[u8],
+    ) -> Result<MasterVolumeKey, Error> {
         let mut aad = self.build_aead_aad(header_salt);
+        aad.extend_from_slice(aad_suffix);
         let mut ct = Vec::with_capacity(KEY_LEN + suite.tag_len());
         ct.extend_from_slice(&self.wrapped_ct);
         ct.extend_from_slice(&self.wrapped_tag);
@@ -2303,6 +2412,96 @@ mod tests {
             restored
                 .unlock_passphrase(suite, b"wrong passphrase", &header_salt)
                 .is_err()
+        );
+    }
+
+    // ---- Duress slots --------------------------------------------------
+
+    #[test]
+    fn duress_slot_classifies_as_duress_and_never_yields_the_mvk() {
+        let suite = CipherSuite::Aes256Gcm;
+        let header_salt = [0x22u8; 32];
+        let slot = Keyslot::new_duress_passphrase(
+            suite,
+            b"duress words",
+            Argon2idParams::TEST_ONLY,
+            &header_salt,
+        )
+        .unwrap();
+        // Survives a serialization round trip, like any slot written to disk.
+        let slot = Keyslot::from_bytes(&slot.to_bytes()).unwrap();
+
+        assert!(matches!(
+            slot.classify_passphrase(suite, b"duress words", &header_salt)
+                .unwrap(),
+            PassphraseMatch::Duress
+        ));
+        assert!(matches!(
+            slot.classify_passphrase(suite, b"other words", &header_salt)
+                .unwrap(),
+            PassphraseMatch::NoMatch
+        ));
+        // A binary without duress support only runs `unlock_passphrase`:
+        // the duress passphrase must fail there like a wrong passphrase.
+        assert!(matches!(
+            slot.unlock_passphrase(suite, b"duress words", &header_salt),
+            Err(Error::KeyslotAuthFailed)
+        ));
+    }
+
+    #[test]
+    fn real_slot_classifies_as_unlocked() {
+        let suite = CipherSuite::ChaCha20Poly1305;
+        let mvk = MasterVolumeKey::from_bytes([0x5a; 32]);
+        let header_salt = [0x33u8; 32];
+        let slot = Keyslot::new_passphrase(
+            suite,
+            &mvk,
+            b"real words",
+            Argon2idParams::TEST_ONLY,
+            &header_salt,
+        )
+        .unwrap();
+        match slot
+            .classify_passphrase(suite, b"real words", &header_salt)
+            .unwrap()
+        {
+            PassphraseMatch::Unlocked(got) => assert_eq!(got.as_bytes(), mvk.as_bytes()),
+            _ => panic!("a real slot must classify as Unlocked"),
+        }
+        assert!(matches!(
+            slot.classify_passphrase(suite, b"wrong", &header_salt)
+                .unwrap(),
+            PassphraseMatch::NoMatch
+        ));
+    }
+
+    #[test]
+    fn duress_slot_is_shaped_like_a_passphrase_slot() {
+        let suite = CipherSuite::Aes256GcmSiv;
+        let header_salt = [0x44u8; 32];
+        let mvk = MasterVolumeKey::from_bytes([0x77; 32]);
+        let real =
+            Keyslot::new_passphrase(suite, &mvk, b"a", Argon2idParams::TEST_ONLY, &header_salt)
+                .unwrap();
+        let duress =
+            Keyslot::new_duress_passphrase(suite, b"b", Argon2idParams::TEST_ONLY, &header_salt)
+                .unwrap();
+        let (r, d) = (real.to_bytes(), duress.to_bytes());
+        // Every plaintext field an inspector can read is the same: kind,
+        // AAD version, KDF parameters, cred / hmac-salt lengths. Only
+        // random values (uuid, salts, nonce, ciphertext) differ.
+        assert_eq!(duress.kind, SlotKind::Passphrase);
+        assert_eq!(r[OFF_KIND], d[OFF_KIND]);
+        assert_eq!(r[OFF_AAD_VERSION], d[OFF_AAD_VERSION]);
+        assert_eq!(real.kdf_params, duress.kdf_params);
+        assert_eq!(
+            r[OFF_CRED_LEN..OFF_CRED_LEN + 2],
+            d[OFF_CRED_LEN..OFF_CRED_LEN + 2]
+        );
+        assert_eq!(
+            r[OFF_HMAC_SALT_LEN..OFF_HMAC_SALT_LEN + 2],
+            d[OFF_HMAC_SALT_LEN..OFF_HMAC_SALT_LEN + 2]
         );
     }
 

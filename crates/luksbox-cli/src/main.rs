@@ -612,6 +612,22 @@ enum Command {
         #[arg(long, value_enum)]
         kdf: Option<KdfStrengthArg>,
     },
+    /// Add a duress passphrase. Entering it where the vault passphrase is
+    /// expected DESTROYS the vault, like `panic` (header and header
+    /// mirror), with no prompt, and reports a wrong passphrase. If it is
+    /// also a real passphrase of the vault, the real one wins: the vault
+    /// opens. On disk the slot looks like any passphrase slot. Standard
+    /// vaults only, for now.
+    EnrollDuress {
+        path: PathBuf,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Argon2id strength for the duress slot. Defaults to the
+        /// strongest cost already used by a passphrase slot of this vault,
+        /// so the duress slot does not stand out by its cost.
+        #[arg(long, value_enum)]
+        kdf: Option<KdfStrengthArg>,
+    },
     /// Remove a keyslot. WARNING: cannot recover access if you remove the last one.
     Revoke {
         path: PathBuf,
@@ -1546,6 +1562,7 @@ fn dispatch(cli: Cli) -> Result<()> {
                     .into(),
             ),
         },
+        Command::EnrollDuress { path, unlock, kdf } => cmd_enroll_duress(&path, &unlock, kdf),
         Command::Revoke { path, unlock, slot } => cmd_revoke(&path, &unlock, slot),
         Command::MigrateFido2Slot { path, unlock, slot } => {
             cmd_migrate_fido2_slot(&path, &unlock, slot)
@@ -5436,6 +5453,26 @@ fn cmd_enroll_passphrase(
     let idx = c.enroll_passphrase(new_pw.as_bytes(), params)?;
     c.persist_header()?;
     println!("enrolled passphrase in slot {idx}");
+    Ok(())
+}
+
+fn cmd_enroll_duress(path: &Path, unlock: &UnlockArgs, kdf: Option<KdfStrengthArg>) -> Result<()> {
+    let mut c = open_container(path, unlock)?;
+    eprintln!(
+        "A duress passphrase DESTROYS this vault when it is entered to open it: \
+         no confirmation, no undo. Keep a header backup somewhere safe if you \
+         may need to recover from a mistake."
+    );
+    let pw = read_passphrase_confirmed("duress passphrase: ", NewSecretFor::ExistingVault)?;
+    let params = kdf_params_for_existing(&c.header, kdf, None);
+    warn_if_weak_kdf(&params);
+    let idx = c.enroll_duress_passphrase(pw.as_bytes(), params)?;
+    c.persist_header()?;
+    println!("enrolled duress passphrase in slot {idx}");
+    println!(
+        "note: `rotate-mvk` empties every other slot, this one included; \
+         enroll it again afterwards"
+    );
     Ok(())
 }
 
@@ -10088,72 +10125,16 @@ fn cmd_panic(
     wipe_data: bool,
     skip_confirm: bool,
 ) -> Result<()> {
-    use luksbox_core::file_util::secure_open_existing_no_follow;
-    use rand_core::{OsRng, RngCore};
-    use std::io::{Seek, SeekFrom, Write};
-
-    // Open the destructive targets FIRST, with no-follow semantics,
-    // and hold the handles across the confirmation prompt. This
-    // eliminates the TOCTOU window where a `vault.is_file()` check
-    // (which follows symlinks) followed by a confirmation prompt
-    // and a later `OpenOptions::open(...)` (which also follows
-    // symlinks) would let an attacker with write access to the
-    // parent directory swap in a symlink and redirect the random-
-    // bytes overwrite to an arbitrary file (e.g. /etc/shadow if
-    // luksbox runs as root). The open holds the inode for the
-    // duration of the prompt; even if the path is later renamed,
-    // our writes still land in the originally-opened file.
-    let header_target = header_path.unwrap_or(vault);
-    let mut hf = secure_open_existing_no_follow(header_target).map_err(|e| {
-        format!(
-            "refusing to open {} for destructive overwrite: {e}",
-            header_target.display()
-        )
-    })?;
-    let mut vf_opt = if wipe_data && header_target != vault {
-        Some(
-            secure_open_existing_no_follow(vault)
-                .map_err(|e| format!("refusing to open {} for data wipe: {e}", vault.display()))?,
-        )
-    } else {
-        None
-    };
-    // R15-H4: size the wipe from the PINNED handle, not from a path
-    // `stat` (which follows symlinks and can be raced between the open
-    // and here), and fail loudly instead of silently wiping 0 bytes.
-    let len_hint = vf_opt
-        .as_ref()
-        .unwrap_or(&hf)
-        .metadata()
-        .map(|m| m.len())
-        .map_err(|e| format!("cannot size {} for the data wipe: {e}", vault.display()))?;
-
-    // v3 crash-recovery sidecars. `panic` MUST destroy the header
-    // mirror too: without it, `Container::open` detects the randomised
-    // live header, transparently recovers the keyslots from
-    // `<header>.header-bak`, and even rewrites (self-heals) the live
-    // header from the mirror on the next open -- so the vault would
-    // stay fully openable and the "no keyslots to attack" guarantee
-    // would be false. The metadata mirror `<vault>.meta-bak` is a full
-    // copy of the encrypted metadata region; it is cryptographically
-    // dead once the keyslots are gone, so like the main metadata region
-    // it is only scrubbed under `--wipe-data`. Open the handles up-front
-    // with the same no-follow semantics and hold them across the
-    // confirmation prompt (same TOCTOU rationale as the header/vault
-    // handles above). A missing sidecar (v2 vault, or one that never got
-    // a mirror) is fine -- skip it.
-    let mut mirrors =
-        luksbox_core::file_util::RecoveryMirrors::open_no_follow(vault, header_target, wipe_data)
-            .map_err(|e| {
-            format!("refusing to open a crash-recovery mirror for destructive overwrite: {e}")
-        })?;
+    // Every target is opened first (no-follow) and held across the
+    // confirmation prompt; see `luksbox_format::destroy::PanicTargets`.
+    let targets = luksbox_format::destroy::PanicTargets::open(vault, header_path, wipe_data)?;
 
     if !skip_confirm {
         eprintln!(
             "PANIC: about to overwrite the header of {} with random bytes.",
-            header_target.display()
+            targets.header_target().display()
         );
-        if let Some(p) = mirrors.header_mirror_path() {
+        if let Some(p) = targets.header_mirror_path() {
             eprintln!(
                 "       ALSO destroying the crash-recovery header mirror {}.",
                 p.display()
@@ -10162,9 +10143,9 @@ fn cmd_panic(
         if wipe_data {
             eprintln!(
                 "       ALSO overwriting the entire vault file ({} bytes).",
-                len_hint
+                targets.wipe_len()
             );
-            if let Some(p) = mirrors.meta_mirror_path() {
+            if let Some(p) = targets.meta_mirror_path() {
                 eprintln!(
                     "       ALSO overwriting the metadata mirror {}.",
                     p.display()
@@ -10181,34 +10162,7 @@ fn cmd_panic(
             return Err("aborted".into());
         }
     }
-    let mut buf = [0u8; HEADER_SIZE];
-    OsRng.fill_bytes(&mut buf);
-    hf.seek(SeekFrom::Start(0))?;
-    hf.write_all(&buf)?;
-    hf.flush()?;
-    // Scrub the recovery mirror(s) in full. This is the load-bearing
-    // part of the fix: leaving the header mirror intact makes the whole
-    // panic reversible. The metadata mirror is only present (and thus
-    // only scrubbed) under `--wipe-data`.
-    mirrors
-        .scrub()
-        .map_err(|e| format!("failed to overwrite a crash-recovery mirror: {e}"))?;
-    if wipe_data {
-        // Inline-header case: vf_opt is None, reuse hf for the full
-        // wipe. Detached-header case: write through vf_opt which
-        // was opened above with the same no-follow semantics.
-        let writer: &mut std::fs::File = vf_opt.as_mut().unwrap_or(&mut hf);
-        writer.seek(SeekFrom::Start(0))?;
-        let mut chunk = vec![0u8; 1 << 20];
-        let mut written = 0u64;
-        while written < len_hint {
-            OsRng.fill_bytes(&mut chunk);
-            let n = ((len_hint - written) as usize).min(chunk.len());
-            writer.write_all(&chunk[..n])?;
-            written += n as u64;
-        }
-        let _ = writer.sync_all();
-    }
+    targets.destroy()?;
     println!("done.");
     Ok(())
 }

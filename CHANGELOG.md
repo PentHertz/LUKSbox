@@ -14,6 +14,28 @@ canonical record.
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Duress passphrase** (`luksbox enroll-duress <vault>`, standard
+  vaults). Entering it where the vault passphrase is expected destroys
+  the vault the way `panic` does (header and header mirror overwritten
+  with random bytes), without a prompt, and reports an ordinary wrong
+  passphrase. On disk the slot is indistinguishable from a passphrase
+  slot. As with GrapheneOS's duress PIN, a passphrase that is both real
+  and duress opens the vault: the real slot always takes precedence,
+  whatever the slot or enrollment order. Older binaries treat the duress
+  passphrase as wrong and never open the vault with it. `rotate-mvk`
+  empties the duress slot with the others. Deniable vaults: not yet.
+
+### Changed
+
+- The `panic` destruction is implemented once, in
+  `luksbox_format::destroy`, and used by the CLI, the GUI and the duress
+  passphrase. The GUI now sizes `--wipe-data` from the opened file handle
+  like the CLI (R15-H4), and the header overwrite is synced to disk.
+
 ## [v0.6.1] - 2026-10-13
 
 First stable release of the v0.6 line. There is no stable v0.6.0: this

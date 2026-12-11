@@ -2109,7 +2109,15 @@ sequenceDiagram
 
 3. **Coerced user / rubber-hose decryption**. If the attacker has
    the device, the PIN, and a finger to apply, the vault opens.
-   Hidden-volume / duress-passphrase functionality is not yet implemented.
+   Hidden volumes are not implemented. A duress passphrase
+   (`enroll-duress`, standard vaults) destroys the vault when it is
+   entered: header and header mirror overwritten, as `panic` does,
+   then reported as a wrong passphrase. On disk a duress slot is a
+   `Passphrase` slot sealing 32 random bytes (never the MVK) with
+   `"lbx:duress/v1"` appended to the slot AAD; unlock tries both AADs
+   on every passphrase slot, and a real slot wins when one passphrase
+   matches both. It does nothing against a copy of the vault taken
+   before the passphrase is entered.
 
 4. **Compromised host while vault is open**. If the host is
    already running attacker code, FIDO2 can't help - the MVK is in

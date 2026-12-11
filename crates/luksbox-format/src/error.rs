@@ -14,6 +14,14 @@ pub enum Error {
     #[error("no keyslot accepted the provided unlock material")]
     UnlockFailed,
 
+    /// The passphrase opened a duress keyslot. Internal to
+    /// `Container::open`, which destroys the vault and returns
+    /// `UnlockFailed` in its place, so a caller (and whoever is watching
+    /// the screen) sees an ordinary wrong passphrase. Same message as
+    /// `UnlockFailed` in case it ever escapes.
+    #[error("no keyslot accepted the provided unlock material")]
+    DuressTriggered,
+
     /// Single failure mode for the deniable header open path. Wrong
     /// passphrase, wrong cipher, wrong Argon2 params, wrong vault file,
     /// truncated input, and AEAD tag failure all collapse into this

@@ -652,7 +652,10 @@ get in touch.
 ### Cryptographic gaps
 
 - **No plausible-deniability hidden volumes.** A user under coercion has no
-  way to reveal a "duress" passphrase that opens a different (decoy) vault.
+  way to reveal a passphrase that opens a different (decoy) vault. What
+  exists is a duress passphrase that *destroys* the vault
+  (`luksbox enroll-duress`, standard vaults): it defeats an adversary who
+  types it into this copy, not one who copied the vault file first.
 - **No PCR-sealed TPM slots yet.** Host-side hardware wrapping ships on
   all three platforms (TPM 2.0 on Linux + Windows, Secure Enclave on
   macOS), but the TPM slots use an empty policy: any caller on the same
@@ -756,10 +759,11 @@ risk first.
    their CPU has no AES-NI and wants to rotate to ChaCha. Both
    require a fresh vault + content migration.
 
-9. **Plausible-deniability hidden volumes.** No "duress
-   passphrase" feature. A user under coercion has no way to open
-   a decoy vault while protecting the real one. Out of scope by
-   design; on the roadmap if there's user demand.
+9. **Plausible-deniability hidden volumes.** A user under coercion
+   has no way to open a decoy vault while protecting the real one.
+   Out of scope by design; on the roadmap if there's user demand.
+   The duress passphrase (`luksbox enroll-duress`) destroys the
+   vault instead of opening a decoy.
 
 10. **Hardware-isolated MVK storage (Linux TPM / macOS Secure
     Enclave / Windows TPM).** Two distinct protection layers to
