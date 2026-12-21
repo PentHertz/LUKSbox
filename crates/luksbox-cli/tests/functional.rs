@@ -634,6 +634,54 @@ fn read_first_bytes(path: &std::path::Path, n: usize) -> Vec<u8> {
 }
 
 #[test]
+fn enroll_duress_then_duress_passphrase_destroys_the_vault() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    assert_ok(&run(dir, &["create", "v.lbx"]), "create");
+    std::fs::write(dir.join("secret.txt"), b"top secret payload").unwrap();
+    assert_ok(
+        &run(dir, &["put", "v.lbx", "secret.txt", "/secret.txt"]),
+        "put",
+    );
+    let mut env = test_env();
+    env.insert("LUKSBOX_NEW_PASSPHRASE", "duress");
+    assert_ok(
+        &run_with(dir, &env, &["enroll-duress", "v.lbx"]),
+        "enroll-duress",
+    );
+    // The real passphrase still opens the vault.
+    assert_ok(&run(dir, &["ls", "v.lbx"]), "ls with the real passphrase");
+
+    let header_bak = dir.join("v.lbx.header-bak");
+    let header_before = read_first_bytes(&dir.join("v.lbx"), 8192);
+    let header_bak_before = read_first_bytes(&header_bak, 8192);
+
+    // A wrong passphrase, for comparison: fails and destroys nothing.
+    let mut wrong = test_env();
+    wrong.insert("LUKSBOX_PASSPHRASE", "wrong");
+    let wrong_out = run_with(dir, &wrong, &["ls", "v.lbx"]);
+    assert_err(&wrong_out, "ls with a wrong passphrase must fail");
+    assert_eq!(header_before, read_first_bytes(&dir.join("v.lbx"), 8192));
+
+    // The duress passphrase: fails with the same message as a wrong one...
+    let mut duress = test_env();
+    duress.insert("LUKSBOX_PASSPHRASE", "duress");
+    let out = run_with(dir, &duress, &["ls", "v.lbx"]);
+    assert_err(&out, "ls with the duress passphrase must fail");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&wrong_out.stderr)
+    );
+    // ...and has destroyed the header and its mirror.
+    assert_ne!(header_before, read_first_bytes(&dir.join("v.lbx"), 8192));
+    assert_ne!(header_bak_before, read_first_bytes(&header_bak, 8192));
+    assert_err(
+        &run(dir, &["ls", "v.lbx"]),
+        "the real passphrase no longer opens a destroyed vault",
+    );
+}
+
+#[test]
 fn panic_destroy_overwrites_header() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();

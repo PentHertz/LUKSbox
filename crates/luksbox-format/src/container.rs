@@ -9,7 +9,7 @@ use fs2::FileExt;
 use luksbox_core::file_util::{atomic_secure_write, secure_create_new, sync_parent_dir};
 use luksbox_core::{
     Argon2idParams, CipherSuite, FLAG_HAS_HEADER_MIRROR, FLAG_HAS_METADATA_MIRROR, HEADER_SIZE,
-    Header, KdfId, Keyslot, MAX_KEYSLOTS, MasterVolumeKey, SlotKind, SubKey,
+    Header, KdfId, Keyslot, MAX_KEYSLOTS, MasterVolumeKey, PassphraseMatch, SlotKind, SubKey,
 };
 
 /// Capture the (device, inode) tuple of an open file. This is the
@@ -2044,12 +2044,27 @@ impl Container {
         header_path: Option<&Path>,
         mut material: UnlockMaterial<'_>,
     ) -> Result<Self, Error> {
-        let (file, header_storage, _header_bytes, header, mvk, recovered) =
-            Self::open_locked_with_header_recovery(path, header_path, |h, b| {
-                let mvk = try_unlock(h, &mut material)?;
-                h.verify_hmac(b, &mvk)?;
-                Ok(mvk)
-            })?;
+        let opened = Self::open_locked_with_header_recovery(path, header_path, |h, b| {
+            let mvk = try_unlock(h, &mut material)?;
+            h.verify_hmac(b, &mvk)?;
+            Ok(mvk)
+        });
+        let (file, header_storage, _header_bytes, header, mvk, recovered) = match opened {
+            // A duress passphrase: destroy the vault, as `luksbox panic`
+            // does (header and its mirror; the data area is left, it is
+            // unreadable without the keyslots and wiping it would take
+            // long enough to be noticed), then fail exactly like a wrong
+            // passphrase. The lock taken by the open was released when its
+            // handles dropped. Best effort: the caller sees the same error
+            // whether or not every overwrite succeeded.
+            Err(Error::DuressTriggered) => {
+                if let Ok(targets) = crate::destroy::PanicTargets::open(path, header_path, false) {
+                    let _ = targets.destroy();
+                }
+                return Err(Error::UnlockFailed);
+            }
+            other => other?,
+        };
         Ok(Self {
             file: Box::new(file),
             path: path.to_path_buf(),
@@ -2453,6 +2468,9 @@ impl Container {
                         );
                         Ok((file, storage, m_bytes, m_header, mvk, true))
                     }
+                    // The mirror carries the same keyslots, duress slot
+                    // included: let the caller destroy the vault.
+                    Some(Err(Error::DuressTriggered)) => Err(Error::DuressTriggered),
                     _ => Err(live_parse_err),
                 }
             }
@@ -3221,6 +3239,35 @@ impl Container {
         self.header.install_slot(idx, slot)?;
         self.header_dirty = true;
         Ok(())
+    }
+
+    /// Add a duress passphrase in the first free slot: entering it where
+    /// the vault passphrase is expected destroys the vault (header and
+    /// header mirror, like `luksbox panic`) and reports a wrong
+    /// passphrase. See `Keyslot::new_duress_passphrase` for why the slot
+    /// cannot be told apart from a real passphrase slot.
+    ///
+    /// Like GrapheneOS's duress PIN, it may equal a real passphrase: the
+    /// real passphrase always takes precedence (see `try_unlock`), so that
+    /// passphrase opens the vault and never destroys it. Enrollment order
+    /// does not matter either. MVK rotation empties every other slot, so a
+    /// duress slot does not survive `rotate-mvk`: enroll it again after.
+    pub fn enroll_duress_passphrase(
+        &mut self,
+        passphrase: &[u8],
+        kdf_params: Argon2idParams,
+    ) -> Result<usize, Error> {
+        self.guard_no_deniable_slot_mutation()?;
+        let idx = self.header.first_free_slot()?;
+        let slot = Keyslot::new_duress_passphrase(
+            self.header.cipher_suite,
+            passphrase,
+            kdf_params,
+            &self.header.header_salt,
+        )?;
+        self.header.install_slot(idx, slot)?;
+        self.header_dirty = true;
+        Ok(idx)
     }
 
     /// Replace slot `idx` with a freshly-built FIDO2 keyslot.
@@ -4387,20 +4434,36 @@ fn try_unlock(
             // The kind-check (`SlotKind::Passphrase`) is structural, it
             // doesn't reveal anything secret since slot kinds are public
             // metadata in the header.
+            //
+            // A duress slot is a `Passphrase` slot too (see
+            // `Keyslot::new_duress_passphrase`); `classify_passphrase`
+            // does the same work for both kinds, so the loop stays
+            // constant-time with or without one.
             let mut found: Option<MasterVolumeKey> = None;
+            let mut duress = false;
             for slot in &header.keyslots {
                 if slot.kind != SlotKind::Passphrase {
                     continue;
                 }
-                if let Ok(mvk) = slot.unlock_passphrase(suite, pw, &header.header_salt)
-                    && found.is_none()
-                {
-                    found = Some(mvk);
+                match slot.classify_passphrase(suite, pw, &header.header_salt) {
+                    Ok(PassphraseMatch::Unlocked(mvk)) if found.is_none() => found = Some(mvk),
+                    Ok(PassphraseMatch::Duress) => duress = true,
+                    _ => {}
                 }
                 // Don't break, keep iterating to maintain
                 // constant time across the whole keyslot table.
             }
-            found.ok_or(Error::UnlockFailed)
+            // Decided only once every slot has been tried, so neither the
+            // order of the slots nor the order they were enrolled in
+            // matters. A real slot always wins over a duress slot, as on
+            // GrapheneOS ("the actual unlock method always takes
+            // precedence"): a passphrase that is both opens the vault and
+            // destroys nothing.
+            match (found, duress) {
+                (Some(mvk), _) => Ok(mvk),
+                (None, true) => Err(Error::DuressTriggered),
+                (None, false) => Err(Error::UnlockFailed),
+            }
         }
         UnlockMaterial::Fido2 {
             passphrase,

@@ -7,7 +7,7 @@
 //! `Receiver` the UI polls every frame.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
@@ -5873,65 +5873,13 @@ pub fn panic_destroy(
     header_path: Option<&Path>,
     wipe_data: bool,
 ) -> Result<(), String> {
-    use luksbox_core::file_util::{RecoveryMirrors, secure_open_existing_no_follow};
-    // No-follow opens for both targets BEFORE any write, closing
-    // the TOCTOU window where a symlink swap in the parent dir
-    // could redirect the random-bytes overwrite to an arbitrary
-    // file (e.g. /etc/shadow if the GUI is somehow running as
-    // root, or the user's own SSH keys if not).
-    let header_target = header_path.unwrap_or(vault);
-    let mut hf = secure_open_existing_no_follow(header_target).map_err(|e| {
-        format!(
-            "refusing to open {} for destructive overwrite: {e}",
-            header_target.display()
-        )
-    })?;
-    let mut vf_opt = if wipe_data && header_target != vault {
-        Some(
-            secure_open_existing_no_follow(vault)
-                .map_err(|e| format!("refusing to open {} for data wipe: {e}", vault.display()))?,
-        )
-    } else {
-        None
-    };
-    // Crash-recovery mirror sidecars. `panic` MUST destroy the header
-    // mirror too: otherwise `Container::open` recovers the keyslots
-    // from `<header>.header-bak` and self-heals the live header, so the
-    // "unrecoverable" destruction is trivially reversible. Opened
-    // no-follow up front like the header/body handles; the metadata
-    // mirror is only opened (and later scrubbed) under a full data wipe.
-    let mut mirrors =
-        RecoveryMirrors::open_no_follow(vault, header_target, wipe_data).map_err(|e| {
-            format!("refusing to open a crash-recovery mirror for destructive overwrite: {e}")
-        })?;
-    let len_hint = std::fs::metadata(vault).map(|m| m.len()).unwrap_or(0);
-
-    let mut buf = [0u8; HEADER_SIZE];
-    OsRng.fill_bytes(&mut buf);
-    hf.seek(SeekFrom::Start(0)).map_err(estr)?;
-    hf.write_all(&buf).map_err(estr)?;
-    hf.flush().map_err(estr)?;
-    // Scrub the recovery mirror(s) in full. Load-bearing: leaving the
-    // header mirror intact makes the whole panic reversible.
-    mirrors
-        .scrub()
-        .map_err(|e| format!("failed to overwrite a crash-recovery mirror: {e}"))?;
-    if wipe_data {
-        let writer: &mut std::fs::File = vf_opt.as_mut().unwrap_or(&mut hf);
-        let len = len_hint;
-        writer.seek(SeekFrom::Start(0)).map_err(estr)?;
-        let mut chunk = vec![0u8; 1 << 20];
-        let mut written = 0u64;
-        while written < len {
-            OsRng.fill_bytes(&mut chunk);
-            let to_write = ((len - written) as usize).min(chunk.len());
-            writer.write_all(&chunk[..to_write]).map_err(estr)?;
-            written += to_write as u64;
-        }
-        writer.flush().map_err(estr)?;
-        let _ = writer.sync_all();
-    }
-    Ok(())
+    // Same implementation as `luksbox panic` and the duress passphrase:
+    // targets opened no-follow first, then header + header mirror (and,
+    // under `wipe_data`, the whole vault and the metadata mirror)
+    // overwritten with random bytes.
+    luksbox_format::destroy::PanicTargets::open(vault, header_path, wipe_data)
+        .and_then(|t| t.destroy())
+        .map_err(estr)
 }
 
 // ---- keyslot helpers ------------------------------------------------------

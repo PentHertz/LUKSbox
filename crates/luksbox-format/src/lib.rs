@@ -13,6 +13,7 @@
 pub mod anchor;
 pub mod container;
 pub mod deniable_header;
+pub mod destroy;
 pub mod error;
 pub mod hybrid_sidecar;
 pub mod metadata;
