@@ -227,7 +227,10 @@ mod tests {
             assert!(!is_usable_face(&ttc[..len], 0), "{len} bytes");
         }
         assert!(!is_usable_face(b"not a font at all", 0));
-        assert!(!is_usable_face(b"ttcf\x00\x01\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff", 0));
+        assert!(!is_usable_face(
+            b"ttcf\x00\x01\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff",
+            0
+        ));
     }
 
     /// egui's own fonts must pass the check: it guards real files, not

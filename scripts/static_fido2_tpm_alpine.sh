@@ -35,9 +35,9 @@ set -eu
 # release build, fails when a bundled library has a known vulnerability or
 # a newer upstream release announces security fixes.
 UDEV_ZERO_VERSION=1.0.4
-LIBCBOR_VERSION=0.14.0
+LIBCBOR_VERSION=0.15.2
 LIBFIDO2_VERSION=1.17.0
-TPM2_TSS_VERSION=4.2.2
+TPM2_TSS_VERSION=4.2.3
 
 OUT="$1"
 PREFIX=/opt/luksbox-static
@@ -63,13 +63,13 @@ fetch "https://github.com/illiliti/libudev-zero/archive/refs/tags/$UDEV_ZERO_VER
     10148cfd6047d387bf71eca72cd19c177084224d96434a118d8def6e0a3d6316 \
     "libudev-zero-$UDEV_ZERO_VERSION.tar.gz"
 fetch "https://github.com/PJK/libcbor/archive/refs/tags/v$LIBCBOR_VERSION.tar.gz" \
-    a8c1516e741562cf95aa4479c64916c3d4d2623e24fdc35e414e2320e7300aae \
+    e11834e757f856d28a4a576611cf6fc3c8cdbcc8be0398900bebe700dbf17008 \
     "libcbor-$LIBCBOR_VERSION.tar.gz"
 fetch "https://developers.yubico.com/libfido2/Releases/libfido2-$LIBFIDO2_VERSION.tar.gz" \
     c1012c8871d71b65872fd5ff1a9d6b0838a55683a03e85ba97479ce57129c736 \
     "libfido2-$LIBFIDO2_VERSION.tar.gz"
 fetch "https://github.com/tpm2-software/tpm2-tss/releases/download/$TPM2_TSS_VERSION/tpm2-tss-$TPM2_TSS_VERSION.tar.gz" \
-    bd4efc89ee01aca8ff771cae268d84333b7594c2d4afee50bb13b859f1113c3f \
+    8c383fca3ccc1c37c4103ecc7b10e8bfad5663bd4968237d02e9fd8367c8dae5 \
     "tpm2-tss-$TPM2_TSS_VERSION.tar.gz"
 
 export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"

@@ -26,10 +26,11 @@ set -euo pipefail
 # mostly response-length checks in the TCTI, SYS and MU layers.
 # 4.2.2: GHSA-89w7-5q38-fgm3 plus bounds fixes in MU, ESYS, SAPI, FAPI
 # and the swtpm TCTI.
+# 4.2.3: GHSA-8fwv-r544-cjrh (FAPI quote PCR selections).
 # Keep in step with .github/actions/stage-tpm2-tss and
 # scripts/static_fido2_tpm_alpine.sh.
-TPM2_TSS_VERSION="4.2.2"
-TPM2_TSS_TARBALL_SHA256="852d6819ccd86394932022e853ab1f6d5b84b61fc9eb1f50233e5107b947ef46"
+TPM2_TSS_VERSION="4.2.3"
+TPM2_TSS_TARBALL_SHA256="8772c30bcf2ac21ae3e5e09b29449dd4b0b14b83ec0c2eec2ab55f47a925d113"
 
 [ $# -eq 1 ] || { echo "usage: $0 DEST_DIR" >&2; exit 2; }
 mkdir -p "$1"

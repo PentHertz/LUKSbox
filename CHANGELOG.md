@@ -75,6 +75,14 @@ entry.
   `/System/Library/Fonts`; the GUI now also tries Hiragino Sans GB,
   Heiti SC and Arial Unicode. Names stored in vaults were never
   affected.
+- **Bundled C libraries with security fixes: tpm2-tss 4.2.3 and libcbor
+  0.15.2.** tpm2-tss 4.2.3 fixes GHSA-8fwv-r544-cjrh, in the FAPI layer.
+  The Windows builds had stayed on 4.2.1 and the CI and release caches
+  had kept their old names, despite the 4.2.2 entry below; both are
+  corrected. libcbor (static FIDO2 + TPM CLI) goes from 0.14.0 to 0.15.2:
+  GHSA-frh9-3gqx-pqg2, GHSA-pj89-8hch-p7vp, GHSA-395p-m7q2-jqh7 and
+  GHSA-jjp4-73pq-ppx9. A rebuild also picks up Alpine's fixed OpenSSL,
+  zlib and musl packages.
 - **Sync bundle in a Google Drive for desktop folder: opens failed at
   random and worked when retried**, with "rollback detected: this
   device saw commit N ..., the bundle now shows M" or "metadata blob
