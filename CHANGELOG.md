@@ -83,6 +83,14 @@ entry.
   GHSA-frh9-3gqx-pqg2, GHSA-pj89-8hch-p7vp, GHSA-395p-m7q2-jqh7 and
   GHSA-jjp4-73pq-ppx9. A rebuild also picks up Alpine's fixed OpenSSL,
   zlib and musl packages.
+- **Rust dependencies with security advisories**: serde_json 1.0.157
+  (RUSTSEC-2026-0649, -0650, -0659), url 2.5.9 (RUSTSEC-2026-0592) and
+  zbus 5.19.1 (RUSTSEC-2026-0724). rustix 1.1.7 fixes an unsoundness
+  (RUSTSEC-2026-0486), and three yanked crates are replaced.
+- **CI and release: the Windows TPM build failed to link** (LNK1181,
+  `tss2-sys.lib`) when it restored a cache. The step that drops the
+  cached tpm2-tss build did not know the directory layout newer cargo
+  versions use.
 - **Sync bundle in a Google Drive for desktop folder: opens failed at
   random and worked when retried**, with "rollback detected: this
   device saw commit N ..., the bundle now shows M" or "metadata blob
