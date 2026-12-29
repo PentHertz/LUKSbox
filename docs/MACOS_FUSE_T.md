@@ -251,7 +251,7 @@ something to exploit).
 **Signature**:
 
 ```
-luksbox mount-fuse-t-helper [--header HDR] [--anchor ANCHOR] [--sync] [--report-ready] <vault.lbx | bundle.lbxs> <mountpoint>
+luksbox mount-fuse-t-helper [--header HDR] [--anchor ANCHOR] [--sync] [--no-apple-double] [--report-ready] <vault.lbx | bundle.lbxs> <mountpoint>
 ```
 
 Stdin: one protocol byte, then the 32-byte MVK: `0x01` a vault file,
@@ -260,8 +260,8 @@ a sync bundle (the helper opens its own sync session; no `--header` or
 `--anchor`). A bundle folder with any other byte, or `0x03` with a
 vault file, is refused.
 
-The GUI passes `--header`, `--anchor`, `--sync` and `--shrink-on-close`
-as the vault was opened. The background `luksbox mount` /
+The GUI passes `--header`, `--anchor`, `--sync`, `--no-apple-double` and
+`--shrink-on-close` as the vault was opened. The background `luksbox mount` /
 `deniable-mount` on Windows starts the same helper (WinFsp ties a mount
 to the process holding it) with `--anchor` and `--sync` as given to
 `mount`, plus `--report-ready`: once the volume is live the helper
@@ -536,9 +536,13 @@ the common path". Items that need attention before Phase 2 / v0.2:
   round-trip.
 
   Because macOS falls back to `._*` AppleDouble files when a volume has
-  no xattrs, mounts pass `noappledouble` (effective with FUSE-T 1.2.9
-  and later, ignored before) and `noapplexattr` (accepted, but not
-  forwarded to the server as of 1.2.9).
+  no xattrs, `luksbox mount --no-apple-double` (a checkbox in the GUI)
+  passes `noappledouble` (effective with FUSE-T 1.2.9 and later, ignored
+  before) and `noapplexattr` (accepted, but not forwarded to the server
+  as of 1.2.9). It is off by default because setting an xattr then fails
+  with `EPERM`: `cp` of a file that has any, such as a download with
+  `com.apple.quarantine`, exits 1 and leaves an empty file, and `ditto`
+  copies nothing. `mv` and `rsync -a` still copy the data.
 
 - **`statfs` reports zeros.** libfuse renders that as "unknown space"
   in `df` and Finder. Real FS-size reporting requires walking the

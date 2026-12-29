@@ -387,6 +387,11 @@ pub struct MountOptions {
     /// it wants to attach extended attributes to (we don't store
     /// xattrs). Takes effect with FUSE-T 1.2.9 and later; older
     /// versions accept the option and ignore it.
+    ///
+    /// Off by default: macOS then has nowhere to put a file's extended
+    /// attributes, setting one fails with `EPERM`, and `cp` of a file
+    /// that has any (every download has `com.apple.quarantine`) gives up
+    /// and leaves an empty file.
     pub noappledouble: bool,
     /// `-o noapplexattr`. Asks for `com.apple.*` extended attributes to
     /// be refused. FUSE-T accepts the option, but as of 1.2.9 its
@@ -407,8 +412,8 @@ impl Default for MountOptions {
             // 1 MiB. At FUSE-T's 32 KiB default a 190 MB copy drew 43
             // COMMIT-driven fsyncs; at 1 MiB it draws 2.
             rwsize: Some(1024 * 1024),
-            noappledouble: true,
-            noapplexattr: true,
+            noappledouble: false,
+            noapplexattr: false,
         }
     }
 }
@@ -516,8 +521,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_options_disable_apple_sidecar_files() {
+    fn apple_sidecar_files_are_refused_only_on_request() {
         let list = MountOptions::default().to_option_list();
+        assert!(!list.contains("noapple"), "{list}");
+
+        let list = MountOptions {
+            noappledouble: true,
+            noapplexattr: true,
+            ..MountOptions::default()
+        }
+        .to_option_list();
         let opts: Vec<&str> = list.split(',').collect();
         assert!(opts.contains(&"noappledouble"), "{list}");
         assert!(opts.contains(&"noapplexattr"), "{list}");
@@ -528,8 +541,6 @@ mod tests {
         let options = MountOptions {
             noatime: true,
             nodev: false,
-            noappledouble: false,
-            noapplexattr: false,
             volname: Some("LUKSbox".into()),
             ..MountOptions::default()
         };

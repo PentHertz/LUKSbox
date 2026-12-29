@@ -85,6 +85,22 @@ mod winfsp;
 ))]
 pub(crate) const LAZY_FLUSH_INTERVAL_SECS: u64 = 30;
 
+static NO_APPLE_DOUBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// FUSE-T only (ignored by the other backends): refuse the `._*`
+/// AppleDouble files macOS writes on a volume without extended
+/// attributes. Off by default, because `cp` and `ditto` then fail on any
+/// file that has extended attributes, such as a download. Process-wide
+/// like [`set_commit_hook`], so set it before calling [`mount`].
+pub fn set_no_apple_double(on: bool) {
+    NO_APPLE_DOUBLE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(all(target_os = "macos", feature = "fuse-t"))]
+pub(crate) fn no_apple_double() -> bool {
+    NO_APPLE_DOUBLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// When the commit hook runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitPoint {

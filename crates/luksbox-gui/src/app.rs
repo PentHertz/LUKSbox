@@ -1345,6 +1345,11 @@ pub struct LuksboxApp {
     /// behavior). Per-vault-session, not persisted across opens --
     /// the user explicitly re-ticks each time they want eager flush.
     mount_sync_mode: bool,
+    /// FUSE-T only: the next mount refuses macOS's `._*` files (CLI
+    /// `--no-apple-double`). Off by default and reset by each mount, like
+    /// `mount_sync_mode`: with it on, `cp` of a file that has extended
+    /// attributes fails.
+    mount_no_apple_double: bool,
     passgen_dialog: Option<PassgenDialog>,
     add_passphrase_modal: Option<AddPassphraseForm>,
     /// PIN typed into the "add FIDO2 keyslot" modal. Wrapped in
@@ -1930,6 +1935,7 @@ impl LuksboxApp {
             versions: None,
             active_vault_path: None,
             mount_sync_mode: false,
+            mount_no_apple_double: false,
             passgen_dialog: None,
             add_passphrase_modal: None,
             add_fido2_pin_modal: None,
@@ -8529,6 +8535,19 @@ impl LuksboxApp {
                  for small vaults or workflows where you need every op \
                  to be crash-durable on return.",
                 );
+            if luksbox_mount::FUSE_BACKEND == "fuse-t" {
+                ui.checkbox(
+                    &mut self.mount_no_apple_double,
+                    "No ._ files (--no-apple-double)",
+                )
+                .on_hover_text(
+                    "Stop macOS from writing ._* files next to files that have \
+                     extended attributes. Needs FUSE-T 1.2.9 or later. Copying \
+                     such a file (any download, for example) into the vault with \
+                     cp or ditto then fails, and cp leaves an empty file. Default \
+                     is OFF.",
+                );
+            }
             let mount_tooltip = if cfg!(target_os = "windows") {
                 "Mount the vault as a Windows drive (auto-picks the next free \
                  letter from Z down). Requires WinFsp installed; use the \
@@ -9344,7 +9363,9 @@ impl LuksboxApp {
         let backend = if luksbox_mount::FUSE_BACKEND == "fuse-t" {
             let give_back = shrink_mode == ShrinkOnFinish::GiveBack;
             let sync_mode = std::mem::take(&mut self.mount_sync_mode);
-            match start_mount_subprocess(opened, &mountpoint, give_back, sync_mode) {
+            let no_apple_double = std::mem::take(&mut self.mount_no_apple_double);
+            match start_mount_subprocess(opened, &mountpoint, give_back, sync_mode, no_apple_double)
+            {
                 Ok(m) => {
                     if let Some(note) = m.sync_note {
                         self.toast_ok(note);
@@ -16087,6 +16108,7 @@ fn start_mount_subprocess(
     mountpoint: &Path,
     shrink_on_close: bool,
     sync_mode: bool,
+    no_apple_double: bool,
 ) -> Result<HelperMount, String> {
     let helper = locate_helper_binary().ok_or_else(|| {
         "could not find the `luksbox` CLI binary alongside the GUI \
@@ -16102,6 +16124,7 @@ fn start_mount_subprocess(
         mountpoint,
         shrink_on_close,
         sync_mode,
+        no_apple_double,
     )
 }
 
@@ -16132,6 +16155,7 @@ fn spawn_mount_helper(
     mountpoint: &Path,
     shrink_on_close: bool,
     sync_mode: bool,
+    no_apple_double: bool,
 ) -> Result<HelperMount, String> {
     use std::io::{Read as _, Write as _};
     use std::process::Stdio;
@@ -16223,6 +16247,9 @@ fn spawn_mount_helper(
     // "Eager flush (--sync)" was only honoured by the in-process mount.
     if sync_mode {
         cmd.arg("--sync");
+    }
+    if no_apple_double {
+        cmd.arg("--no-apple-double");
     }
     cmd.stdin(Stdio::piped());
     // stdout is irrelevant - the helper doesn't print anything on
@@ -17918,8 +17945,16 @@ mod helper_command_tests {
                 create_warning: None,
             };
             let profile = sandboxed.then(shipped_profile);
-            let mut m = spawn_mount_helper(&helper, profile.as_deref(), opened, &mnt, false, false)
-                .unwrap();
+            let mut m = spawn_mount_helper(
+                &helper,
+                profile.as_deref(),
+                opened,
+                &mnt,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
             assert!(m.bundle);
             assert!(
                 m.sync_note

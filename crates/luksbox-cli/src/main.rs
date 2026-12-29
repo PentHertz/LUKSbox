@@ -801,6 +801,13 @@ enum Command {
         /// Ignored for deniable vaults.
         #[arg(long)]
         shrink_on_close: bool,
+        /// macOS with FUSE-T 1.2.9 or later: refuse the `._*` files macOS
+        /// writes next to files that have extended attributes. Copying
+        /// such a file (any download, for example) into the vault with
+        /// `cp` or `ditto` then FAILS, and `cp` leaves an empty file:
+        /// clear them first with `xattr -c <file>`, or use `rsync`.
+        #[arg(long)]
+        no_apple_double: bool,
     },
     /// Subprocess-isolated mount helper. Reads a 32-byte
     /// MasterVolumeKey from stdin and uses it to open the vault
@@ -836,6 +843,9 @@ enum Command {
         /// As `luksbox mount --shrink-on-close`.
         #[arg(long)]
         shrink_on_close: bool,
+        /// As `luksbox mount --no-apple-double`.
+        #[arg(long)]
+        no_apple_double: bool,
         /// Where to mount the vault.
         mountpoint: PathBuf,
     },
@@ -959,6 +969,9 @@ enum Command {
         /// trade-off as the standard mount.
         #[arg(long)]
         sync: bool,
+        /// See `luksbox mount --no-apple-double`.
+        #[arg(long)]
+        no_apple_double: bool,
     },
     /// Open a deniable-header file and print the inner-header
     /// fields. Use to verify the header is openable with the supplied
@@ -1889,15 +1902,19 @@ fn dispatch_inner(cli: Cli) -> Result<()> {
             private_mount,
             sync,
             shrink_on_close,
-        } => cmd_mount(
-            &path,
-            &unlock,
-            foreground,
-            mountpoint.as_deref(),
-            private_mount,
-            sync,
-            shrink_on_close,
-        ),
+            no_apple_double,
+        } => {
+            apply_no_apple_double(no_apple_double);
+            cmd_mount(
+                &path,
+                &unlock,
+                foreground,
+                mountpoint.as_deref(),
+                private_mount,
+                sync,
+                shrink_on_close,
+            )
+        }
         Command::MountFuseTHelper {
             vault,
             header,
@@ -1906,15 +1923,19 @@ fn dispatch_inner(cli: Cli) -> Result<()> {
             report_ready,
             shrink_on_close,
             mountpoint,
-        } => cmd_mount_fuse_t_helper(
-            &vault,
-            header.as_deref(),
-            anchor.as_deref(),
-            sync,
-            report_ready,
-            shrink_on_close,
-            &mountpoint,
-        ),
+            no_apple_double,
+        } => {
+            apply_no_apple_double(no_apple_double);
+            cmd_mount_fuse_t_helper(
+                &vault,
+                header.as_deref(),
+                anchor.as_deref(),
+                sync,
+                report_ready,
+                shrink_on_close,
+                &mountpoint,
+            )
+        }
         Command::Umount { mountpoint } => cmd_umount(&mountpoint),
         Command::DeniableInit {
             path,
@@ -1952,19 +1973,23 @@ fn dispatch_inner(cli: Cli) -> Result<()> {
             anchor,
             mountpoint,
             sync,
-        } => cmd_deniable_mount(
-            &path,
-            &cipher,
-            argon2_m,
-            argon2_t,
-            argon2_p,
-            &credential,
-            kyber_path.as_deref(),
-            foreground,
-            anchor.as_deref(),
-            &mountpoint,
-            sync,
-        ),
+            no_apple_double,
+        } => {
+            apply_no_apple_double(no_apple_double);
+            cmd_deniable_mount(
+                &path,
+                &cipher,
+                argon2_m,
+                argon2_t,
+                argon2_p,
+                &credential,
+                kyber_path.as_deref(),
+                foreground,
+                anchor.as_deref(),
+                &mountpoint,
+                sync,
+            )
+        }
         Command::DeniableInfo {
             path,
             cipher,
@@ -7842,6 +7867,14 @@ fn validate_mountpoint_safety(user_supplied: &Path, canonical: &Path) -> Result<
         }
     }
     Ok(())
+}
+
+/// `--no-apple-double`, for the mount this process is about to make.
+fn apply_no_apple_double(on: bool) {
+    if on && luksbox_mount::FUSE_BACKEND != "fuse-t" {
+        eprintln!("warning: --no-apple-double only applies to FUSE-T mounts on macOS; ignored");
+    }
+    luksbox_mount::set_no_apple_double(on);
 }
 
 fn cmd_mount(

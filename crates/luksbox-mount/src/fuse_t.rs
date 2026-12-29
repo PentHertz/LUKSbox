@@ -67,6 +67,8 @@ fn mount_foreground(
     let mut options = MountOptions::default();
     // Show a friendlier name in Finder than the default "luksbox".
     options.volname = Some("LUKSbox".to_string());
+    options.noappledouble = crate::no_apple_double();
+    options.noapplexattr = options.noappledouble;
     // R12-08: re-verify the mountpoint inode immediately before the
     // mount call to catch a swap in the window since the probe.
     crate::mountpoint::reverify_mountpoint(mountpoint, probe_inode)?;

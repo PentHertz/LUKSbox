@@ -27,6 +27,16 @@ entry.
 
 ### Added
 
+- **macOS: `--no-apple-double` keeps `._*` files out of a mounted vault**
+  (#43). On `luksbox mount` and `deniable-mount`, and a checkbox next to
+  Eager flush in the GUI; FUSE-T mounts then pass `noappledouble` and
+  `noapplexattr`. Needs FUSE-T 1.2.9 or later (`brew upgrade --cask
+  fuse-t`); older versions ignore the options. Files already in a vault
+  are not removed. Off by default: a mounted vault does not store
+  extended attributes, so with the option on, `cp` and `ditto` of a file
+  that has some (any download has `com.apple.quarantine`) fail, and `cp`
+  leaves an empty file. Clear them first (`xattr -c <file>`) or copy with
+  `rsync`.
 - **Mount a sync bundle from the GUI on macOS (FUSE-T).** It said
   "Mounting a sync bundle is not available with FUSE-T yet". The GUI
   now hands the bundle to its FUSE-T mount helper as the Windows
@@ -66,10 +76,6 @@ entry.
 
 ### Fixed
 
-- **macOS: `._*` files appeared next to files written to a mounted vault**
-  (#43). FUSE-T mounts now pass `noappledouble` and `noapplexattr`.
-  Needs FUSE-T 1.2.9 or later (`brew upgrade --cask fuse-t`); older
-  versions ignore the options. Files already in a vault are not removed.
 - **GUI on macOS 15 and later: Chinese file names showed as boxes**
   (#42). The fallback font was PingFang, which macOS no longer keeps in
   `/System/Library/Fonts`; the GUI now also tries Hiragino Sans GB,

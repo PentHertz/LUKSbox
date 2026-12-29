@@ -174,17 +174,24 @@ struct MountProcess {
 
 impl MountProcess {
     fn spawn(dir: &Path, vault: &str, mountpoint: &Path) -> Self {
-        Self::spawn_with(dir, vault, mountpoint, &[])
+        Self::spawn_with(dir, vault, mountpoint, &[], &[])
     }
 
     /// [`spawn`](Self::spawn) with extra environment (a sync bundle's
-    /// per-device state folder and label).
-    fn spawn_with(dir: &Path, vault: &str, mountpoint: &Path, env: &[(&str, &str)]) -> Self {
+    /// per-device state folder and label) and `mount` flags.
+    fn spawn_with(
+        dir: &Path,
+        vault: &str,
+        mountpoint: &Path,
+        env: &[(&str, &str)],
+        flags: &[&str],
+    ) -> Self {
         let log = dir.join("mount.log");
         let out = File::create(&log).expect("create mount log");
         let child = Command::new(bin())
             .arg("mount")
             .arg("-f")
+            .args(flags)
             .arg(vault)
             .arg(mountpoint)
             .current_dir(dir)
@@ -370,6 +377,7 @@ fn a_created_bundle_mounts_and_publishes_at_umount() {
             ("LUKSBOX_SYNC_STATE_DIR", &st_a),
             ("LUKSBOX_DEVICE_LABEL", "a"),
         ],
+        &[],
     );
     let hello = in_mount(&mountpoint, "hello.txt");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -423,6 +431,111 @@ fn a_created_bundle_mounts_and_publishes_at_umount() {
         std::fs::read(dir.join("out.txt")).unwrap(),
         b"written through a bundle mount"
     );
+}
+
+/// Mounts a new vault with `flags`, waits until it is usable, runs `body`
+/// on the mountpoint, and unmounts.
+#[cfg(all(target_os = "macos", feature = "fuse-t"))]
+fn with_fuse_t_mount(flags: &[&str], body: impl FnOnce(&Path, &Path)) {
+    let _serial = one_mount_test_at_a_time();
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    assert_ok(&run(dir, &["create", "vault.lbx"]), "create");
+    std::fs::write(dir.join("ready.txt"), b"ready").unwrap();
+    assert_ok(
+        &run(dir, &["put", "vault.lbx", "ready.txt", "/ready.txt"]),
+        "put",
+    );
+    let mountpoint = new_mountpoint(dir);
+    let mut mount = MountProcess::spawn_with(dir, "vault.lbx", &mountpoint, &[], flags);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !mountpoint.join("ready.txt").exists() {
+        if let Some(status) = mount.child.try_wait().expect("try_wait") {
+            panic!("luksbox mount exited early ({status}):\n{}", mount.log());
+        }
+        assert!(Instant::now() < deadline, "not mounted:\n{}", mount.log());
+        thread::sleep(Duration::from_millis(200));
+    }
+    body(dir, &mountpoint);
+    assert_ok(
+        &run(dir, &["umount", &mountpoint.to_string_lossy()]),
+        "umount",
+    );
+    assert!(mount.wait_exit(Duration::from_secs(30)).is_some());
+}
+
+/// A file marked the way macOS marks every download.
+#[cfg(all(target_os = "macos", feature = "fuse-t"))]
+fn quarantined_file(dir: &Path, data: &[u8]) -> PathBuf {
+    let file = dir.join("download.bin");
+    std::fs::write(&file, data).unwrap();
+    let out = Command::new("/usr/bin/xattr")
+        .args(["-w", "com.apple.quarantine", "0081;00000000;Safari;"])
+        .arg(&file)
+        .output()
+        .expect("run xattr");
+    assert_ok(&out, "xattr -w");
+    file
+}
+
+/// Default FUSE-T mount: copying a downloaded file in keeps its data.
+/// With `noappledouble` always on, `cp` failed and left an empty file.
+#[cfg(all(target_os = "macos", feature = "fuse-t"))]
+#[test]
+fn a_quarantined_file_copies_into_a_default_mount() {
+    if !mount_backend_or_skip() {
+        return;
+    }
+    with_fuse_t_mount(&[], |dir, mountpoint| {
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let src = quarantined_file(dir, &data);
+        for tool in ["/bin/cp", "/usr/bin/ditto"] {
+            let dst = mountpoint.join("copied.bin");
+            let out = Command::new(tool).arg(&src).arg(&dst).output().unwrap();
+            assert_ok(&out, tool);
+            assert!(std::fs::read(&dst).unwrap() == data, "{tool}: data differs");
+            std::fs::remove_file(&dst).unwrap();
+        }
+    });
+}
+
+/// `--no-apple-double` (issue #43): no `._*` file, even for a file whose
+/// extended attributes macOS wants to keep; plain writes still work.
+#[cfg(all(target_os = "macos", feature = "fuse-t"))]
+#[test]
+fn no_apple_double_keeps_sidecar_files_out() {
+    if !mount_backend_or_skip() {
+        return;
+    }
+    // FUSE-T before 1.2.9 ignores the option.
+    let supported = [
+        "/usr/local/lib/libfuse-t.dylib",
+        "/opt/homebrew/lib/libfuse-t.dylib",
+    ]
+    .iter()
+    .filter_map(|p| std::fs::read(p).ok())
+    .any(|lib| lib.windows(15).any(|w| w == b"--noappledouble"));
+    if !supported {
+        eprintln!("[skip] this FUSE-T has no noappledouble support");
+        return;
+    }
+    with_fuse_t_mount(&["--no-apple-double"], |_, mountpoint| {
+        let file = mountpoint.join("a.txt");
+        std::fs::write(&file, b"plain write").unwrap();
+        // Refused by FUSE-T; without the option this makes ._a.txt.
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-w", "user.test", "v"])
+            .arg(&file)
+            .output()
+            .expect("run xattr");
+        assert_eq!(std::fs::read(&file).unwrap(), b"plain write");
+        let sidecars: Vec<_> = std::fs::read_dir(mountpoint)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("._"))
+            .collect();
+        assert!(sidecars.is_empty(), "{sidecars:?}");
+    });
 }
 
 /// Unmounts a Windows mountpoint that is still mounted when dropped (the
