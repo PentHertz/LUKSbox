@@ -535,6 +535,11 @@ the common path". Items that need attention before Phase 2 / v0.2:
   in the trait by default, so they short-circuit without a kernel
   round-trip.
 
+  Because macOS falls back to `._*` AppleDouble files when a volume has
+  no xattrs, mounts pass `noappledouble` (effective with FUSE-T 1.2.9
+  and later, ignored before) and `noapplexattr` (accepted, but not
+  forwarded to the server as of 1.2.9).
+
 - **`statfs` reports zeros.** libfuse renders that as "unknown space"
   in `df` and Finder. Real FS-size reporting requires walking the
   Vfs's chunk index, doable but not implemented.

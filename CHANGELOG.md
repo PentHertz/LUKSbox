@@ -66,6 +66,15 @@ entry.
 
 ### Fixed
 
+- **macOS: `._*` files appeared next to files written to a mounted vault**
+  (#43). FUSE-T mounts now pass `noappledouble` and `noapplexattr`.
+  Needs FUSE-T 1.2.9 or later (`brew upgrade --cask fuse-t`); older
+  versions ignore the options. Files already in a vault are not removed.
+- **GUI on macOS 15 and later: Chinese file names showed as boxes**
+  (#42). The fallback font was PingFang, which macOS no longer keeps in
+  `/System/Library/Fonts`; the GUI now also tries Hiragino Sans GB,
+  Heiti SC and Arial Unicode. Names stored in vaults were never
+  affected.
 - **Sync bundle in a Google Drive for desktop folder: opens failed at
   random and worked when retried**, with "rollback detected: this
   device saw commit N ..., the bundle now shows M" or "metadata blob
