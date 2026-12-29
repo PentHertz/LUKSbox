@@ -14,16 +14,33 @@ canonical record.
 
 ---
 
-## [v0.7.1-rc.1] - Unreleased
+## [v0.7.1] - 2026-12-29
 
-Second release candidate of the v0.7 line (not tagged yet; the date is
-set when it is): `v0.7.0-rc.1` (its entry below) plus the changes listed
-here. Sync bundles are still experimental: keep a `.lbx` copy of
-anything that matters (`luksbox sync export`).
+First stable release of the v0.7 line. There is no stable v0.7.0: this
+release is `v0.7.0-rc.1` and `v0.7.1-rc.1` (their entries below) plus the
+changes listed here, made since the second release candidate. Sync
+bundles are still experimental: keep a `.lbx` copy of anything that
+matters (`luksbox sync export`).
 
-Upgrading from v0.7.0-rc.1: nothing to do; vaults and sync bundles open
-unchanged and keep their format. From v0.6.x: see the `v0.7.0-rc.1`
-entry.
+Upgrading from v0.6.x: existing vaults, headers, anchors and keyslots
+open unchanged and keep their format. A sync bundle needs v0.7.0-rc.1 or
+later to open. From a v0.7 release candidate: nothing to do.
+
+Highlights since v0.6.1, details here and in the release candidates'
+entries:
+
+- **Sync bundles (`.lbxs`), experimental.** A vault kept as a folder of
+  small encrypted objects in a cloud folder: only changed parts upload,
+  and several devices can use it, offline changes included. Created from
+  the GUI, the command line or the wizard; mounted on every platform.
+- **`luksbox merge`** joins two copies of a `.lbx`, and a `.lbx` in a
+  cloud folder now gets an automatic rollback anchor on each device.
+- **Resizable file list region** (`luksbox size --metadata-size`, the
+  wizard, the GUI), for faster saves on slow drives.
+- **macOS:** Chinese file names show in the GUI again (#42), and
+  `--no-apple-double` keeps `._*` files out of a mounted vault (#43).
+- **Security updates** of the bundled C libraries and of Rust
+  dependencies.
 
 ### Added
 
@@ -37,6 +54,44 @@ entry.
   that has some (any download has `com.apple.quarantine`) fail, and `cp`
   leaves an empty file. Clear them first (`xattr -c <file>`) or copy with
   `rsync`.
+
+### Fixed
+
+- **GUI on macOS 15 and later: Chinese file names showed as boxes**
+  (#42). The fallback font was PingFang, which macOS no longer keeps in
+  `/System/Library/Fonts`; the GUI now also tries Hiragino Sans GB,
+  Heiti SC and Arial Unicode. Names stored in vaults were never
+  affected.
+- **Bundled C libraries with security fixes: tpm2-tss 4.2.3 and libcbor
+  0.15.2.** tpm2-tss 4.2.3 fixes GHSA-8fwv-r544-cjrh, in the FAPI layer.
+  The Windows builds had stayed on 4.2.1 and the CI and release caches
+  had kept their old names in `v0.7.1-rc.1`, whose entry says otherwise;
+  both are corrected. libcbor (static FIDO2 + TPM CLI) goes from 0.14.0
+  to 0.15.2: GHSA-frh9-3gqx-pqg2, GHSA-pj89-8hch-p7vp,
+  GHSA-395p-m7q2-jqh7 and GHSA-jjp4-73pq-ppx9. A rebuild also picks up Alpine's fixed OpenSSL,
+  zlib and musl packages.
+- **Rust dependencies with security advisories**: serde_json 1.0.157
+  (RUSTSEC-2026-0649, -0650, -0659), url 2.5.9 (RUSTSEC-2026-0592) and
+  zbus 5.19.1 (RUSTSEC-2026-0724). rustix 1.1.7 fixes an unsoundness
+  (RUSTSEC-2026-0486), and three yanked crates are replaced.
+- **CI and release: the Windows TPM build failed to link** (LNK1181,
+  `tss2-sys.lib`) when it restored a cache. The step that drops the
+  cached tpm2-tss build did not know the directory layout newer cargo
+  versions use.
+
+## [v0.7.1-rc.1] - 2026-11-12
+
+Second release candidate of the v0.7 line: `v0.7.0-rc.1` (its entry
+below) plus the changes listed here. Sync bundles are still
+experimental: keep a `.lbx` copy of anything that matters (`luksbox sync
+export`).
+
+Upgrading from v0.7.0-rc.1: nothing to do; vaults and sync bundles open
+unchanged and keep their format. From v0.6.x: see the `v0.7.0-rc.1`
+entry.
+
+### Added
+
 - **Mount a sync bundle from the GUI on macOS (FUSE-T).** It said
   "Mounting a sync bundle is not available with FUSE-T yet". The GUI
   now hands the bundle to its FUSE-T mount helper as the Windows
@@ -76,27 +131,6 @@ entry.
 
 ### Fixed
 
-- **GUI on macOS 15 and later: Chinese file names showed as boxes**
-  (#42). The fallback font was PingFang, which macOS no longer keeps in
-  `/System/Library/Fonts`; the GUI now also tries Hiragino Sans GB,
-  Heiti SC and Arial Unicode. Names stored in vaults were never
-  affected.
-- **Bundled C libraries with security fixes: tpm2-tss 4.2.3 and libcbor
-  0.15.2.** tpm2-tss 4.2.3 fixes GHSA-8fwv-r544-cjrh, in the FAPI layer.
-  The Windows builds had stayed on 4.2.1 and the CI and release caches
-  had kept their old names, despite the 4.2.2 entry below; both are
-  corrected. libcbor (static FIDO2 + TPM CLI) goes from 0.14.0 to 0.15.2:
-  GHSA-frh9-3gqx-pqg2, GHSA-pj89-8hch-p7vp, GHSA-395p-m7q2-jqh7 and
-  GHSA-jjp4-73pq-ppx9. A rebuild also picks up Alpine's fixed OpenSSL,
-  zlib and musl packages.
-- **Rust dependencies with security advisories**: serde_json 1.0.157
-  (RUSTSEC-2026-0649, -0650, -0659), url 2.5.9 (RUSTSEC-2026-0592) and
-  zbus 5.19.1 (RUSTSEC-2026-0724). rustix 1.1.7 fixes an unsoundness
-  (RUSTSEC-2026-0486), and three yanked crates are replaced.
-- **CI and release: the Windows TPM build failed to link** (LNK1181,
-  `tss2-sys.lib`) when it restored a cache. The step that drops the
-  cached tpm2-tss build did not know the directory layout newer cargo
-  versions use.
 - **Sync bundle in a Google Drive for desktop folder: opens failed at
   random and worked when retried**, with "rollback detected: this
   device saw commit N ..., the bundle now shows M" or "metadata blob

@@ -110,10 +110,10 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          # `-tss421`: tpm2-tss 4.2.0 -> 4.2.1. tss-esapi-sys declares no
+          # `-tss423`: tpm2-tss 4.2.1 -> 4.2.3. tss-esapi-sys declares no
           # rerun-if-* triggers, so an old cache would keep the old
           # vendored tpm2-tss despite the new staged source.
-          shared-key: ci-test-tss421-${{ matrix.profile }}
+          shared-key: ci-test-tss423-${{ matrix.profile }}
       - name: Linux deps
         uses: ./.github/actions/apt-install
         with:
@@ -580,9 +580,9 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          # `-tss421`: see the test job; drops caches holding the old
-          # vendored tpm2-tss 4.2.0.
-          shared-key: ci-build-tss421-${{ matrix.target }}
+          # `-tss423`: see the test job; drops caches holding an older
+          # vendored tpm2-tss.
+          shared-key: ci-build-tss423-${{ matrix.target }}
       - name: Linux deps
         uses: ./.github/actions/apt-install
         with:

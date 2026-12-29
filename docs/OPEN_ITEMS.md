@@ -2,7 +2,7 @@
 
 What the testing and performance pass of 2026-11-07/08 left to do.
 Everything else it found is fixed and listed in `CHANGELOG.md`
-(v0.7.0-rc.1, tagged 2026-11-10, and v0.7.1-rc.1 in preparation); how
+(v0.7.0-rc.1, v0.7.1-rc.1 and v0.7.1); how
 to run each check is in `TESTING.md`; measured speeds are in
 `docs/PERFORMANCE.md`.
 

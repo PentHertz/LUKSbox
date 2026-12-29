@@ -302,7 +302,8 @@ jobs:
           # so a restored cache would keep linking the old static tpm2-tss
           # into the Linux bundled-tpm lanes despite the new staged source.
           # Bumped to v5 on 2026-11-10: tpm2-tss 4.2.0 -> 4.2.1, same reason.
-          shared-key: release-v5
+          # Bumped to v6 on 2026-12-29: tpm2-tss -> 4.2.3, same reason.
+          shared-key: release-v6
 
       - name: Derive LUKSBOX_VERSION
         # On a tag push (`refs/tags/vX.Y.Z`), GITHUB_REF_NAME is the tag
