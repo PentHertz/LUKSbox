@@ -71,8 +71,9 @@ entries:
   GHSA-395p-m7q2-jqh7 and GHSA-jjp4-73pq-ppx9. A rebuild also picks up Alpine's fixed OpenSSL,
   zlib and musl packages.
 - **Rust dependencies with security advisories**: serde_json 1.0.157
-  (RUSTSEC-2026-0649, -0650, -0659), url 2.5.9 (RUSTSEC-2026-0592) and
-  zbus 5.19.1 (RUSTSEC-2026-0724). rustix 1.1.7 fixes an unsoundness
+  (RUSTSEC-2026-0649, -0650, -0659), url 2.5.9 (RUSTSEC-2026-0592),
+  zbus 5.19.2 (RUSTSEC-2026-0724, -0740) and zvariant 5.15.2
+  (RUSTSEC-2026-0741). rustix 1.1.7 fixes an unsoundness
   (RUSTSEC-2026-0486), and three yanked crates are replaced.
 - **CI and release: the Windows TPM build failed to link** (LNK1181,
   `tss2-sys.lib`) when it restored a cache. The step that drops the
