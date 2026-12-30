@@ -12,11 +12,11 @@ description: >-
 inputs:
   tpm2-tss-version:
     description: tpm2-tss release tag to build. Must satisfy the
-      tss-esapi-sys minimum (4.1.3). 4.2.0 carries the fixes for the
-      security advisories open against 4.1.3; keep in step with
-      scripts/stage_tpm2_tss.sh.
+      tss-esapi-sys minimum (4.1.3). 4.2.3 carries the fixes for the
+      security advisories open against 4.1.3 to 4.2.2; keep in step
+      with scripts/stage_tpm2_tss.sh.
     required: false
-    default: "4.2.0"
+    default: "4.2.3"
 runs:
   using: composite
   steps:
@@ -70,6 +70,8 @@ runs:
         $pins = @{
             '4.1.3' = '43328bfefcdcdff1b89a45e7f2bba246d4ec6847801e864d696337a956b33f0b'
             '4.2.0' = '354aaa996c5737b6d3871296095820385682a133252b56abfb375d9f1f39ccce'
+            '4.2.1' = '6fa6fe8a35d043fc108b7ae086d62b8472398856a17ebfe0eb949c042b4d3fa8'
+            '4.2.3' = 'b3fda77536cf4b97f74b4b437c5f64998c0bd64ded39a3899aef324430bb6936'
         }
         if (-not $pins.ContainsKey($ver)) {
             Write-Error "no SHA-256 pin recorded for tpm2-tss $ver; add it to the `$pins table in stage-tpm2-tss/action.yml"
@@ -90,7 +92,7 @@ runs:
         # build script writes its own minimum (4.1.3) there.
         Set-Content "$src\VERSION" $ver -NoNewline
 
-        # tpm2-tss 4.2.0's solution adds ARM and ARM64 platforms and lists
+        # tpm2-tss 4.2's solution adds ARM and ARM64 platforms and lists
         # them before x64. tss-esapi-sys runs `msbuild /p:Configuration=Release
         # tpm2-tss.sln` without a platform, so MSBuild builds the first one
         # it finds and fails ("The BaseOutputPath/OutputPath property is
@@ -216,9 +218,12 @@ runs:
         #    any cargo build.
         $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
         if (Test-Path $target) {
+            # Older cargo keeps this state in `build/<name>-<hash>` and
+            # `.fingerprint/<name>-<hash>`, newer cargo in
+            # `build/<name>/<hash>`: the filter has to match both.
             # -Force: also walk into `.fingerprint`, which counts as hidden
             # on some platforms.
-            $stale = @(Get-ChildItem -Path $target -Directory -Recurse -Depth 3 -Force -Filter 'tss-esapi-sys-*' |
+            $stale = @(Get-ChildItem -Path $target -Directory -Recurse -Depth 3 -Force -Filter 'tss-esapi-sys*' |
                 Where-Object { $_.Parent.Name -in @('build', '.fingerprint') })
             foreach ($d in $stale) { Remove-Item -Recurse -Force $d.FullName }
             Write-Host "==> dropped $($stale.Count) cached tss-esapi-sys build dir(s) under $target"

@@ -43,6 +43,14 @@ mod unix_statvfs;
 ))]
 mod mountpoint;
 
+// "The mount is still saving" lock, so `unmount` returns only once the
+// vault is saved and released; used by both Unix mount adapters.
+#[cfg(any(
+    all(any(target_os = "linux", target_os = "macos"), feature = "fuse"),
+    all(target_os = "macos", feature = "fuse-t"),
+))]
+mod busy;
+
 // Shared fork-to-background helpers (`luksbox mount` daemonizes by
 // default), used by both Unix mount adapters.
 #[cfg(any(
@@ -77,6 +85,57 @@ mod winfsp;
 ))]
 pub(crate) const LAZY_FLUSH_INTERVAL_SECS: u64 = 30;
 
+static NO_APPLE_DOUBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// FUSE-T only (ignored by the other backends): refuse the `._*`
+/// AppleDouble files macOS writes on a volume without extended
+/// attributes. Off by default, because `cp` and `ditto` then fail on any
+/// file that has extended attributes, such as a download. Process-wide
+/// like [`set_commit_hook`], so set it before calling [`mount`].
+pub fn set_no_apple_double(on: bool) {
+    NO_APPLE_DOUBLE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(all(target_os = "macos", feature = "fuse-t"))]
+pub(crate) fn no_apple_double() -> bool {
+    NO_APPLE_DOUBLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// When the commit hook runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitPoint {
+    /// After a deferred-flush timer save, with the Vfs locked.
+    Periodic,
+    /// After the final save of an unmount.
+    Unmount,
+}
+
+type CommitHook = Box<dyn FnMut(CommitPoint) + Send>;
+static COMMIT_HOOK: std::sync::Mutex<Option<CommitHook>> = std::sync::Mutex::new(None);
+
+/// Install (or clear) a hook the mount calls after its saves. A vault in
+/// a sync bundle uses it to publish what was saved (periodically, and at
+/// unmount). The hook is process-wide and survives the fork of a
+/// background mount, so set it before calling [`mount`].
+pub fn set_commit_hook(hook: Option<CommitHook>) {
+    if let Ok(mut g) = COMMIT_HOOK.lock() {
+        *g = hook;
+    }
+}
+
+#[cfg(any(
+    all(any(target_os = "linux", target_os = "macos"), feature = "fuse"),
+    all(target_os = "macos", feature = "fuse-t"),
+    all(target_os = "windows", feature = "winfsp"),
+))]
+pub(crate) fn commit_point(p: CommitPoint) {
+    if let Ok(mut g) = COMMIT_HOOK.lock()
+        && let Some(h) = g.as_mut()
+    {
+        h(p);
+    }
+}
+
 /// Final save when a mount ends, shared by the three backends:
 /// `Vfs::finish`, which flushes and then gives back the free space at the
 /// end of the vault if `Vfs::set_shrink_on_close(true)` was called. The
@@ -95,6 +154,21 @@ pub(crate) fn finish_on_unmount(vfs: &mut luksbox_vfs::Vfs) {
         ),
         Err(e) => eprintln!("luksbox-mount: final unmount flush failed: {e}"),
     }
+    commit_point(CommitPoint::Unmount);
+}
+
+/// Flush from the deferred-flush timer, then give the commit hook its
+/// periodic chance, still under the caller's Vfs lock so no write can
+/// slip in between the save and the hook.
+#[cfg(any(
+    all(any(target_os = "linux", target_os = "macos"), feature = "fuse"),
+    all(target_os = "macos", feature = "fuse-t"),
+    all(target_os = "windows", feature = "winfsp"),
+))]
+pub(crate) fn flush_and_commit(vfs: &mut luksbox_vfs::Vfs) -> Result<(), luksbox_vfs::Error> {
+    vfs.flush()?;
+    commit_point(CommitPoint::Periodic);
+    Ok(())
 }
 
 /// Re-export of `winfsp::winfsp_preflight` so the GUI can fail the
@@ -314,6 +388,7 @@ pub enum MountError {
          rebuild luksbox-mount with the matching feature flag.\n\
         - Linux: `apt install libfuse3-dev` and the `fuse` feature.\n\
         - macOS (kext-free): `brew tap macos-fuse-t/homebrew-cask && \
+           brew trust --cask macos-fuse-t/cask/fuse-t && \
            brew install --cask fuse-t` and the `fuse-t` feature.\n\
         - macOS (legacy): `brew install --cask macfuse` and the \
            `fuse` feature.\n\

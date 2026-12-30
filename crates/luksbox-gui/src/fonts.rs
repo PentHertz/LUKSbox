@@ -50,30 +50,37 @@ fn candidates() -> Vec<Candidate> {
     ]
 }
 
-/// macOS: PingFang (Chinese ideographs) + Apple SD Gothic Neo
-/// (hangul) + Hiragino Sans (kana). All /System/Library/Fonts paths
-/// are stable across recent macOS releases; whichever are readable
-/// get used.
+/// macOS: a Chinese font, Hiragino Sans (kana) and Apple SD Gothic Neo
+/// (hangul). macOS 15 removed PingFang from /System/Library/Fonts (it is
+/// now a downloadable asset, and the copy the OS keeps for itself has a
+/// private outline format), so the fonts that stayed there follow it:
+/// Hiragino Sans GB, then Heiti SC (issue #42). The first usable
+/// "sys-cjk" wins.
+#[cfg(any(target_os = "macos", test))]
+fn macos_candidates() -> Vec<Candidate> {
+    let sys = std::path::Path::new("/System/Library/Fonts");
+    [
+        ("sys-cjk", "PingFang.ttc", 0),
+        ("sys-cjk", "Hiragino Sans GB.ttc", 0),
+        // Face 0 is Heiti TC, face 1 Heiti SC.
+        ("sys-cjk", "STHeiti Light.ttc", 1),
+        ("sys-cjk", "STHeiti Medium.ttc", 1),
+        ("sys-cjk", "Supplemental/Arial Unicode.ttf", 0),
+        ("sys-kana", "ヒラギノ角ゴシック W3.ttc", 0),
+        ("sys-hangul", "AppleSDGothicNeo.ttc", 0),
+    ]
+    .into_iter()
+    .map(|(name, file, index)| Candidate {
+        name,
+        path: sys.join(file),
+        index,
+    })
+    .collect()
+}
+
 #[cfg(target_os = "macos")]
 fn candidates() -> Vec<Candidate> {
-    let sys = std::path::Path::new("/System/Library/Fonts");
-    vec![
-        Candidate {
-            name: "sys-cjk",
-            path: sys.join("PingFang.ttc"),
-            index: 0,
-        },
-        Candidate {
-            name: "sys-kana",
-            path: sys.join("ヒラギノ角ゴシック W3.ttc"),
-            index: 0,
-        },
-        Candidate {
-            name: "sys-hangul",
-            path: sys.join("AppleSDGothicNeo.ttc"),
-            index: 0,
-        },
-    ]
+    macos_candidates()
 }
 
 /// Linux/BSD: Noto Sans CJK under its common distro paths, then
@@ -105,14 +112,40 @@ fn candidates() -> Vec<Candidate> {
     .collect()
 }
 
-/// True iff `bytes` starts with a plausible TTF/OTF/TTC magic. epaint
-/// PANICS on an unparseable font file, so gate on the magic rather
-/// than crashing the whole GUI over a truncated or exotic file.
-fn looks_like_font(bytes: &[u8]) -> bool {
-    matches!(
-        bytes.get(..4),
-        Some(b"\x00\x01\x00\x00") | Some(b"OTTO") | Some(b"ttcf") | Some(b"true")
-    )
+/// True iff face `index` of `bytes` is a TTF/OTF/TTC face with outlines
+/// epaint can draw. epaint PANICS on a font it cannot parse (or a face
+/// index out of range), and a face with only Apple's private `hvgl`
+/// outlines would load but draw nothing, keeping a usable candidate
+/// from being tried.
+fn is_usable_face(bytes: &[u8], index: u32) -> bool {
+    fn be_u32(bytes: &[u8], at: usize) -> Option<usize> {
+        let b = bytes.get(at..at.checked_add(4)?)?;
+        Some(u32::from_be_bytes(b.try_into().ok()?) as usize)
+    }
+    fn check(bytes: &[u8], index: usize) -> Option<bool> {
+        let face = if bytes.get(..4)? == b"ttcf" {
+            if index >= be_u32(bytes, 8)? {
+                return Some(false);
+            }
+            be_u32(bytes, 12 + index.checked_mul(4)?)?
+        } else if index == 0 {
+            0
+        } else {
+            return Some(false);
+        };
+        let header = bytes.get(face..face.checked_add(12)?)?;
+        if !matches!(&header[..4], b"\x00\x01\x00\x00" | b"OTTO" | b"true") {
+            return Some(false);
+        }
+        let tables = usize::from(u16::from_be_bytes([header[4], header[5]]));
+        let records = bytes.get(face + 12..(face + 12).checked_add(tables * 16)?)?;
+        Some(
+            records
+                .chunks_exact(16)
+                .any(|r| matches!(&r[..4], b"glyf" | b"CFF " | b"CFF2")),
+        )
+    }
+    check(bytes, index as usize).unwrap_or(false)
 }
 
 /// Append whichever candidate system fonts exist to egui's fallback
@@ -122,15 +155,15 @@ pub fn install_unicode_fallbacks(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let mut installed = false;
     for cand in candidates() {
-        // Two candidates may share a `name` (the Linux first-hit list);
-        // keep only the first that loads.
+        // Candidates may share a `name` (alternatives for the same
+        // script); keep only the first that loads.
         if fonts.font_data.contains_key(cand.name) {
             continue;
         }
         let Ok(bytes) = std::fs::read(&cand.path) else {
             continue;
         };
-        if !looks_like_font(&bytes) {
+        if !is_usable_face(&bytes, cand.index) {
             continue;
         }
         let mut data = egui::FontData::from_owned(bytes);
@@ -147,5 +180,75 @@ pub fn install_unicode_fallbacks(ctx: &egui::Context) {
     }
     if installed {
         ctx.set_fonts(fonts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The headers of a font face with a single table.
+    fn face(table: &[u8; 4]) -> Vec<u8> {
+        let mut f = b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00".to_vec();
+        f.extend_from_slice(table);
+        f.extend_from_slice(&[0; 12]);
+        f
+    }
+
+    fn collection(faces: &[&[u8; 4]]) -> Vec<u8> {
+        let mut f = b"ttcf\x00\x01\x00\x00".to_vec();
+        f.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        let start = 12 + faces.len() * 4;
+        for i in 0..faces.len() {
+            f.extend_from_slice(&((start + i * 28) as u32).to_be_bytes());
+        }
+        for table in faces {
+            f.extend(face(table));
+        }
+        f
+    }
+
+    #[test]
+    fn only_faces_with_drawable_outlines_are_used() {
+        assert!(is_usable_face(&face(b"glyf"), 0));
+        assert!(!is_usable_face(&face(b"glyf"), 1));
+        assert!(!is_usable_face(&face(b"hvgl"), 0));
+
+        let ttc = collection(&[b"hvgl", b"CFF "]);
+        assert!(!is_usable_face(&ttc, 0));
+        assert!(is_usable_face(&ttc, 1));
+        assert!(!is_usable_face(&ttc, 2));
+    }
+
+    #[test]
+    fn truncated_or_foreign_files_are_refused() {
+        let ttc = collection(&[b"glyf"]);
+        for len in 0..ttc.len() {
+            assert!(!is_usable_face(&ttc[..len], 0), "{len} bytes");
+        }
+        assert!(!is_usable_face(b"not a font at all", 0));
+        assert!(!is_usable_face(
+            b"ttcf\x00\x01\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff",
+            0
+        ));
+    }
+
+    /// egui's own fonts must pass the check: it guards real files, not
+    /// only the synthetic ones above.
+    #[test]
+    fn real_fonts_are_usable() {
+        for (name, data) in egui::FontDefinitions::default().font_data {
+            assert!(is_usable_face(&data.font, data.index), "{name}");
+        }
+    }
+
+    /// Issue #42: macOS 15 and later have no PingFang.ttc.
+    #[test]
+    fn macos_has_chinese_fonts_besides_pingfang() {
+        let others = macos_candidates()
+            .into_iter()
+            .filter(|c| c.name == "sys-cjk" && !c.path.ends_with("PingFang.ttc"))
+            .count();
+        assert!(others >= 2);
     }
 }

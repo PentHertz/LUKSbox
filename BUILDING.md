@@ -37,7 +37,7 @@ TPM 2.0 keyslots are opt-in on every platform:
 - `--features bundled-tpm` compiles a vendored tpm2-tss during
   `cargo build` instead. Stage the pinned source first: on its own,
   tss-esapi-sys clones its minimum, 4.1.3, which has security advisories
-  fixed in 4.2.0. The release builds do this:
+  fixed in 4.2.0 to 4.2.3. The release builds do this:
 
   ```bash
   export TPM2_TSS_SOURCE_PATH="$(scripts/stage_tpm2_tss.sh /tmp/tpm2-tss-src)"
@@ -61,7 +61,7 @@ TPM 2.0 keyslots are opt-in on every platform:
   of tpm2-tss.)
 
   The vendored libraries are built static-only, so the resulting
-  binary embeds the tss2 core (4.2.0 when staged as above) and has no `libtss2-*.so`
+  binary embeds the tss2 core (4.2.3 when staged as above) and has no `libtss2-*.so`
   runtime dependency; at runtime only the small TCTI module (for
   example `libtss2-tcti-device.so.0` on Linux, from the distro's
   tpm2-tss packages) is loaded when a TPM slot is actually used.
@@ -194,6 +194,7 @@ Works on both Intel (`x86_64-apple-darwin`) and Apple Silicon
    **FUSE-T (recommended, kext-free):**
    ```bash
    brew tap macos-fuse-t/homebrew-cask
+   brew trust --cask macos-fuse-t/cask/fuse-t   # Homebrew versions that ask for it
    brew install --cask fuse-t
    ```
    FUSE-T (https://www.fuse-t.org/) uses an NFS-over-loopback
@@ -260,6 +261,32 @@ cargo build --release -p luksbox-gui
 
 If `cargo build` complains it can't find `fido.h`, your
 `PKG_CONFIG_PATH` isn't set, re-export it.
+
+The flavour release builds ship, with FUSE-T and the Secure Enclave
+(the Secure Enclave backend needs `swiftc`, from the Xcode Command Line
+Tools; without it the build silently falls back to a stub that refuses
+Secure Enclave keyslots at run time):
+
+```bash
+cargo build --release -p luksbox-cli -p luksbox-gui --no-default-features \
+  --features luksbox-cli/hardware,luksbox-cli/fuse-t,luksbox-gui/hardware,luksbox-gui/fuse-t
+```
+
+- **FUSE-T library path.** `libfuse-t.dylib` is installed as
+  `@rpath/libfuse-t.dylib`; the CLI and GUI build scripts add FUSE-T's
+  library folder (from `FUSE_T_LIB_DIR`, `PKG_CONFIG_PATH`,
+  `/usr/local/lib` or `/opt/homebrew/lib`) to the binaries' rpath, so a
+  local build runs as is. Before 0.7.0-rc.1 it aborted with "Library not
+  loaded: @rpath/libfuse-t.dylib" unless `DYLD_FALLBACK_LIBRARY_PATH`
+  was set. Test binaries of other crates linking FUSE-T still need
+  `DYLD_FALLBACK_LIBRARY_PATH=/usr/local/lib` (as in CI). Release
+  bundles rewrite the reference with dylibbundler.
+- **Hardware AES on Apple Silicon.** `.cargo/config.toml` builds the
+  `aes` / `polyval` crates with `--cfg aes_armv8 --cfg polyval_armv8`
+  for `aarch64-apple-darwin` (and Linux aarch64), without which they
+  run in software: about 2.7x slower for the default cipher. A
+  `RUSTFLAGS` environment variable replaces those per-target flags;
+  if you set one, add the two cfgs to it.
 
 ### Universal binary (Intel + Apple Silicon in one)
 
@@ -336,15 +363,15 @@ Linux).
    driver, no admin rights. Three things to stage first:
 
    ```powershell
-   # a. tpm2-tss 4.2.0 source at a SHORT path (deep paths trip
+   # a. tpm2-tss 4.2.3 source at a SHORT path (deep paths trip
    #    MSBuild's file tracker with an inscrutable MSB6003; the
    #    repo snapshot is required - the autotools dist tarball
    #    omits the VS solution). Same version the release builds pin.
-   Invoke-WebRequest -Uri "https://github.com/tpm2-software/tpm2-tss/archive/refs/tags/4.2.0.zip" -OutFile "$env:TEMP\t2t.zip"
+   Invoke-WebRequest -Uri "https://github.com/tpm2-software/tpm2-tss/archive/refs/tags/4.2.3.zip" -OutFile "$env:TEMP\t2t.zip"
    Expand-Archive "$env:TEMP\t2t.zip" -DestinationPath "$env:TEMP\t2t"
-   $env:TPM2_TSS_SOURCE_PATH = "$env:TEMP\t2t\tpm2-tss-4.2.0"
+   $env:TPM2_TSS_SOURCE_PATH = "$env:TEMP\t2t\tpm2-tss-4.2.3"
    # The tss-esapi-sys build script runs MSBuild without a platform,
-   # and 4.2.0's solution lists ARM first; make it build x64:
+   # and the 4.2 solutions list ARM first; make it build x64:
    $env:Platform = "x64"
 
    # b. OpenSSL 3 with x64 import libs (tss2-esys links libcrypto.lib
@@ -756,8 +783,12 @@ provider installed system-wide. Pick one:
 **FUSE-T (recommended, kext-free):**
 ```bash
 brew tap macos-fuse-t/homebrew-cask
+brew trust --cask macos-fuse-t/cask/fuse-t   # Homebrew versions that ask for it
 brew install --cask fuse-t
 ```
+Recent Homebrew refuses casks from a third-party tap until you trust
+them ("Refusing to load cask ... from untrusted tap"); the `brew trust`
+line trusts this one cask, not the whole tap.
 No kernel extension, no Privacy & Security prompt, no Apple-Silicon
 Reduced-Security dance. Just install and mount works.
 
@@ -776,7 +807,7 @@ If you built from source, or want the bare CLI on PATH:
 ```bash
 brew install libfido2
 # Pick one:
-brew tap macos-fuse-t/homebrew-cask && brew install --cask fuse-t   # kext-free
+brew tap macos-fuse-t/homebrew-cask && brew trust --cask macos-fuse-t/cask/fuse-t && brew install --cask fuse-t   # kext-free
 brew install --cask macfuse                                         # kext-based
 ```
 
@@ -837,7 +868,7 @@ The full security-regression matrix runs as 10 named gate suites in
 |---|---|
 | `error: linking with cc failed: cannot find -lfido2` | libfido2 not installed for the build target. Linux: `apt install libfido2-dev`. macOS: `brew install libfido2` + export `PKG_CONFIG_PATH`. Windows: `vcpkg install libfido2:x64-windows-static-md` + set `VCPKG_ROOT`. |
 | `bindgen ... cannot find libclang.so` | Install `clang`/LLVM: Linux `apt install clang`; Windows `winget install LLVM.LLVM` + `LIBCLANG_PATH=C:\Program Files\LLVM\bin`. |
-| `no such file or directory: fuse3.h` | Linux: `apt install libfuse3-dev`. macOS: install a FUSE provider (`brew tap macos-fuse-t/homebrew-cask && brew install --cask fuse-t` for kext-free, or `brew install --cask macfuse` for the legacy kext-based path) - needed at build *and* runtime. |
+| `no such file or directory: fuse3.h` | Linux: `apt install libfuse3-dev`. macOS: install a FUSE provider (`brew tap macos-fuse-t/homebrew-cask && brew trust --cask macos-fuse-t/cask/fuse-t && brew install --cask fuse-t` for kext-free, or `brew install --cask macfuse` for the legacy kext-based path) - needed at build *and* runtime. |
 | `the WinFsp driver is not present` at runtime | Install WinFsp 2.x from <https://winfsp.dev/rel/>. |
 | Cross-build for arm64 errors `pkg-config has not been configured to support cross-compilation` | The build script handles this for you, set `PKG_CONFIG_ALLOW_CROSS=1` if invoking cargo by hand. |
 | osxcross compile fails with `gen_sdk_package.sh` errors | You're missing the SDK tarball under `tarballs/`. Apple license forbids us from shipping it; see the macOS cross section. |

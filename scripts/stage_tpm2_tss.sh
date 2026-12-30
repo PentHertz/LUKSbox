@@ -22,10 +22,15 @@ set -euo pipefail
 
 # Bump deliberately, together with the hash. 4.2.0: 4.1.3 has eleven
 # security advisories fixed upstream (ten in 4.1.4, one more in 4.2.0).
+# 4.2.1: nine more advisories (GHSA-h664-qxhh-gx3w and eight others),
+# mostly response-length checks in the TCTI, SYS and MU layers.
+# 4.2.2: GHSA-89w7-5q38-fgm3 plus bounds fixes in MU, ESYS, SAPI, FAPI
+# and the swtpm TCTI.
+# 4.2.3: GHSA-8fwv-r544-cjrh (FAPI quote PCR selections).
 # Keep in step with .github/actions/stage-tpm2-tss and
 # scripts/static_fido2_tpm_alpine.sh.
-TPM2_TSS_VERSION="4.2.0"
-TPM2_TSS_TARBALL_SHA256="5f5907d3a3ca1e37c2d6d4027b4ccda5bbad61873751fb78ebecaca5744218a5"
+TPM2_TSS_VERSION="4.2.3"
+TPM2_TSS_TARBALL_SHA256="8772c30bcf2ac21ae3e5e09b29449dd4b0b14b83ec0c2eec2ab55f47a925d113"
 
 [ $# -eq 1 ] || { echo "usage: $0 DEST_DIR" >&2; exit 2; }
 mkdir -p "$1"

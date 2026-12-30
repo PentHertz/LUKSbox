@@ -686,6 +686,9 @@ pub struct OpenedVault {
     /// this as a modal listing the broken file paths + original
     /// sizes after the open completes.
     pub tolerated_inodes: Vec<luksbox_vfs::ToleratedInode>,
+    /// A step after the create itself (header v3, maximum size) failed:
+    /// the vault exists and is open, the user is told what to redo.
+    pub create_warning: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -809,6 +812,21 @@ impl SepFactors {
         })
     }
 }
+
+/// Whether Secure Enclave keyslots can be made here: the backend is
+/// compiled in (`--features hardware` on macOS) and this Mac has an
+/// enclave. Checked once; the GUI greys out the Secure Enclave choices
+/// otherwise, instead of letting a whole create / enroll form be filled
+/// in before `pre_check_sep` refuses it.
+pub fn sep_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(luksbox_sep::SepSealer::available)
+}
+
+/// Hover text of a greyed-out Secure Enclave choice.
+pub const SEP_UNAVAILABLE: &str = "Secure Enclave keyslots are not available: this build has no \
+     Secure Enclave support (build with --features hardware on macOS), or this Mac has no \
+     Secure Enclave.";
 
 /// Probe the local macOS Secure Enclave without sealing anything.
 /// Returns Ok(()) if the enclave is reachable, Err with a friendly
@@ -1016,6 +1034,7 @@ pub fn create_vault_tpm2_only(
         deniable_fido2_recovery: None,
         deniable_tpm_blob_path,
         tolerated_inodes: Vec::new(),
+        create_warning: None,
     })
 }
 
@@ -1326,6 +1345,7 @@ pub fn create_vault_with_tpm_factors_deniable(
         deniable_fido2_recovery,
         deniable_tpm_blob_path,
         tolerated_inodes: Vec::new(),
+        create_warning: None,
     })
 }
 
@@ -1622,6 +1642,7 @@ pub fn create_vault_with_tpm_factors_only(
         deniable_fido2_recovery: None,
         deniable_tpm_blob_path: None,
         tolerated_inodes: Vec::new(),
+        create_warning: None,
     })
 }
 
@@ -2353,6 +2374,7 @@ fn create_sep_passphrase_deniable(
         deniable_fido2_recovery: None,
         deniable_tpm_blob_path: None,
         tolerated_inodes: Vec::new(),
+        create_warning: None,
     })
 }
 
@@ -2437,6 +2459,7 @@ pub fn create_vault_sep_only(opts: CreateOpts, biometric: bool) -> Result<Opened
         deniable_fido2_recovery: None,
         deniable_tpm_blob_path: None,
         tolerated_inodes: Vec::new(),
+        create_warning: None,
     })
 }
 
@@ -2456,6 +2479,17 @@ fn refuse_existing_create_targets(opts: &CreateOpts, kyber: Option<&Path>) -> Re
     let exists = |p: &Path| p.symlink_metadata().is_ok();
     if exists(&opts.path) {
         return Err(format!("{} already exists", opts.path.display()));
+    }
+    // The files a create writes next to the vault (and that a failed
+    // create removes again): one left from another vault is refused
+    // here, so the clean-up only ever deletes what this create made.
+    for side in created_sidecar_paths(opts) {
+        if exists(&side) {
+            return Err(format!(
+                "{} already exists (left from another vault?); move it aside first",
+                side.display()
+            ));
+        }
     }
     if let Some(hp) = &opts.header_path
         && exists(hp)
@@ -2477,6 +2511,42 @@ fn refuse_existing_create_targets(opts: &CreateOpts, kyber: Option<&Path>) -> Re
         ));
     }
     Ok(())
+}
+
+/// The sidecars a create may write next to the vault (and its detached
+/// header): `<vault>.meta-bak`, `<vault>.header-bak`, `<vault>.hybrid`,
+/// `<header>.header-bak`.
+fn created_sidecar_paths(opts: &CreateOpts) -> Vec<PathBuf> {
+    let with_ext = |p: &Path, ext: &str| {
+        let mut s = p.as_os_str().to_os_string();
+        s.push(".");
+        s.push(ext);
+        PathBuf::from(s)
+    };
+    let mut paths: Vec<PathBuf> = ["meta-bak", "header-bak", "hybrid"]
+        .iter()
+        .map(|ext| with_ext(&opts.path, ext))
+        .collect();
+    if let Some(hp) = &opts.header_path {
+        paths.push(with_ext(hp, "header-bak"));
+    }
+    paths
+}
+
+/// After a create failed midway: remove what it wrote. Every path here
+/// (vault, its mirrors and post-quantum sidecar, detached header and its
+/// mirror, anchor, seed file) was checked free by
+/// `refuse_existing_create_targets` before anything was written, so
+/// nothing that existed before is touched.
+fn remove_created_vault_files(opts: &CreateOpts) {
+    let mut paths: Vec<PathBuf> = vec![opts.path.clone()];
+    paths.extend(created_sidecar_paths(opts));
+    paths.extend(opts.header_path.iter().cloned());
+    paths.extend(opts.anchor_path.iter().cloned());
+    paths.extend(opts.hybrid_kyber_path.iter().cloned());
+    for p in paths {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 /// R15-I4: vault entry names are attacker-controlled (a hostile vault
@@ -2790,19 +2860,39 @@ pub fn create_vault(opts: CreateOpts) -> Result<OpenedVault, String> {
             )?
         }
     };
-    if let Some(ap) = opts.anchor_path.as_ref() {
-        cont.init_anchor(ap.clone(), 1).map_err(estr)?;
+    // The vault file (and any sidecar) exists from here on. If a later
+    // step fails, remove what this create wrote: leaving it made every
+    // retry fail with "already exists" (the targets were checked to be
+    // free before anything was written, so nothing else is removed).
+    if let Some(ap) = opts.anchor_path.as_ref()
+        && let Err(e) = cont.init_anchor(ap.clone(), 1)
+    {
+        drop(cont);
+        remove_created_vault_files(&opts);
+        return Err(estr(e));
     }
     if let Some(bp) = opts.backup_passphrase.as_ref() {
-        cont.enroll_passphrase(bp.as_bytes(), kdf_params)
-            .map_err(estr)?;
-        cont.persist_header().map_err(estr)?;
+        let r = cont
+            .enroll_passphrase(bp.as_bytes(), kdf_params)
+            .map_err(estr)
+            .and_then(|_| cont.persist_header().map_err(estr));
+        if let Err(e) = r {
+            drop(cont);
+            remove_created_vault_files(&opts);
+            return Err(e);
+        }
     }
     let has_fido2 = header_has_fido2(&cont.header);
     let has_hybrid_pq = header_has_hybrid_pq(&cont.header);
     let has_tpm = header_has_tpm(&cont.header);
     let cipher = cipher_label(cont.header.cipher_suite).to_string();
-    let vfs = Vfs::open(cont).map_err(estr)?;
+    let vfs = match Vfs::open(cont) {
+        Ok(v) => v,
+        Err(e) => {
+            remove_created_vault_files(&opts);
+            return Err(estr(e));
+        }
+    };
     Ok(OpenedVault {
         vfs,
         vault_path: opts.path,
@@ -2815,6 +2905,7 @@ pub fn create_vault(opts: CreateOpts) -> Result<OpenedVault, String> {
         deniable_fido2_recovery: captured_fido2_recovery,
         deniable_tpm_blob_path: None,
         tolerated_inodes: Vec::new(),
+        create_warning: None,
     })
 }
 
@@ -3606,12 +3697,13 @@ pub fn unlock_vault(opts: UnlockOpts) -> Result<OpenedVault, String> {
             deniable_fido2_recovery: None,
             deniable_tpm_blob_path: None,
             tolerated_inodes,
+            create_warning: None,
         });
     }
     let mut cont = match opts.method {
         UnlockMethod::Passphrase => {
             let pw = opts.passphrase.as_ref().ok_or("passphrase required")?;
-            Container::open(
+            crate::sync_gui::open_with_material(
                 &opts.path,
                 opts.header_path.as_deref(),
                 UnlockMaterial::Passphrase(pw.as_bytes()),
@@ -3766,13 +3858,16 @@ pub fn unlock_vault(opts: UnlockOpts) -> Result<OpenedVault, String> {
     let trusted_gen = if let Some(ap) = opts.anchor_path.as_ref() {
         cont.set_anchor(Some(ap.clone())).map_err(estr)?
     } else {
+        // A vault in a cloud folder: this device's automatic anchor.
+        crate::sync_gui::attach_auto_anchor(&mut cont)?;
         None
     };
     let has_fido2 = header_has_fido2(&cont.header);
     let has_hybrid_pq = header_has_hybrid_pq(&cont.header);
     let has_tpm = header_has_tpm(&cont.header);
     let cipher = cipher_label(cont.header.cipher_suite).to_string();
-    let vfs = open_vfs_with_optional_recovery(cont, opts.recovery_mode)?;
+    let mut vfs = open_vfs_with_optional_recovery(cont, opts.recovery_mode)?;
+    crate::sync_gui::settle_auto_anchor(&mut vfs)?;
     if let Some(anchor_gen) = trusted_gen {
         match anchor::compare(anchor_gen, vfs.vault_generation()) {
             anchor::VerificationOutcome::Ok | anchor::VerificationOutcome::AnchorStale { .. } => {}
@@ -3800,6 +3895,7 @@ pub fn unlock_vault(opts: UnlockOpts) -> Result<OpenedVault, String> {
         deniable_fido2_recovery: None,
         deniable_tpm_blob_path: None,
         tolerated_inodes,
+        create_warning: None,
     })
 }
 
@@ -4133,11 +4229,7 @@ fn unlock_with_fido2(
 ) -> Result<Container, String> {
     use luksbox_fido2::{Fido2Authenticator, RP_ID};
     let header_src = header_path.unwrap_or(path);
-    let mut f =
-        luksbox_core::file_util::open_existing_read_no_follow_policy(header_src).map_err(estr)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes).map_err(estr)?;
-    drop(f);
+    let header_bytes = crate::sync_gui::read_header_src(header_src, path).map_err(estr)?;
     let header = Header::from_bytes(&header_bytes).map_err(estr)?;
     let mut auth = make_fido2_authenticator();
     // Every FIDO2 slot (wrap + direct) is a candidate in ONE batched
@@ -4186,7 +4278,7 @@ fn unlock_with_fido2(
         // still fails (e.g. a legacy-convention slot on Windows), drop
         // the slot from the candidate set and re-assert the rest.
         let slot = candidates.remove(idx);
-        match Container::open(
+        match crate::sync_gui::open_with_material(
             path,
             header_path,
             UnlockMaterial::Fido2 {
@@ -4222,11 +4314,7 @@ fn unlock_with_tpm2(path: &Path, header_path: Option<&Path>) -> Result<Container
     // friendly rather than "TPM unsealed something but it didn't
     // match anything".
     let header_src = header_path.unwrap_or(path);
-    let mut f =
-        luksbox_core::file_util::open_existing_read_no_follow_policy(header_src).map_err(estr)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes).map_err(estr)?;
-    drop(f);
+    let header_bytes = crate::sync_gui::read_header_src(header_src, path).map_err(estr)?;
     let header = Header::from_bytes(&header_bytes).map_err(estr)?;
     if !header
         .keyslots
@@ -4273,7 +4361,7 @@ fn unlock_with_tpm2(path: &Path, header_path: Option<&Path>) -> Result<Container
     let mut unseal_errs = luksbox_format::UnsealErrors::default();
     let mut unseal = |blob: &[u8]| unseal_errs.record(unseal_inner(blob));
 
-    Container::open(
+    crate::sync_gui::open_with_material(
         path,
         header_path,
         UnlockMaterial::Tpm2 {
@@ -4301,11 +4389,7 @@ fn unlock_via_sep(
     passphrase: Option<&str>,
 ) -> Result<Container, String> {
     let header_src = header_path.unwrap_or(path);
-    let mut f =
-        luksbox_core::file_util::open_existing_read_no_follow_policy(header_src).map_err(estr)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes).map_err(estr)?;
-    drop(f);
+    let header_bytes = crate::sync_gui::read_header_src(header_src, path).map_err(estr)?;
     let header = Header::from_bytes(&header_bytes).map_err(estr)?;
     // Non-hybrid SEP slots (plain / biometric / fused FIDO2 / passphrase).
     if !header
@@ -4496,7 +4580,7 @@ fn open_sep_common(
         let mut unseal_errs = luksbox_format::UnsealErrors::default();
         let mut unseal = |blob: &[u8]| unseal_errs.record(unseal_inner(blob));
 
-        match Container::open(
+        match crate::sync_gui::open_with_material(
             path,
             header_path,
             UnlockMaterial::Sep {
@@ -4534,11 +4618,7 @@ fn unlock_via_hybrid_pq_sep(
     use luksbox_pq::seed_file;
 
     let header_src = header_path.unwrap_or(path);
-    let mut f =
-        luksbox_core::file_util::open_existing_read_no_follow_policy(header_src).map_err(estr)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes).map_err(estr)?;
-    drop(f);
+    let header_bytes = crate::sync_gui::read_header_src(header_src, path).map_err(estr)?;
     let header = Header::from_bytes(&header_bytes).map_err(estr)?;
     if !header
         .keyslots
@@ -4554,9 +4634,12 @@ fn unlock_via_hybrid_pq_sep(
     let seed = seed_file::read(kyber_path, seed_pw.as_bytes())
         .map_err(|e| format!("read kyber seed: {e}"))?;
     // v3 vault-binding verification (see `read_for_vault` doc).
-    let entries =
-        hybrid_sidecar::read_for_vault(&hybrid_sidecar::sidecar_path(path), path, header_path)
-            .map_err(|e| format!("read hybrid sidecar: {e}"))?;
+    let entries = crate::sync_gui::read_hybrid_for_vault(
+        &hybrid_sidecar::sidecar_path(path),
+        path,
+        header_path,
+    )
+    .map_err(|e| format!("read hybrid sidecar: {e}"))?;
 
     // Per-slot ML-KEM decapsulation closure, consumed by open_sep_common.
     let decap = |idx: usize| -> Option<[u8; 32]> {
@@ -4595,11 +4678,7 @@ fn unlock_with_tpm2_fido2(
     use luksbox_tpm::{SealedBlob, Tpm2Sealer};
 
     let header_src = header_path.unwrap_or(path);
-    let mut f =
-        luksbox_core::file_util::open_existing_read_no_follow_policy(header_src).map_err(estr)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes).map_err(estr)?;
-    drop(f);
+    let header_bytes = crate::sync_gui::read_header_src(header_src, path).map_err(estr)?;
     let header = Header::from_bytes(&header_bytes).map_err(estr)?;
     if !header
         .keyslots
@@ -4652,7 +4731,7 @@ fn unlock_with_tpm2_fido2(
             // `Container::open` reports only UnlockFailed; keep the reason.
             let mut unseal_errs = luksbox_format::UnsealErrors::default();
             let mut unseal = |blob: &[u8]| unseal_errs.record(unseal_inner(blob));
-            Container::open(
+            crate::sync_gui::open_with_material(
                 path,
                 header_path,
                 UnlockMaterial::Tpm2Fido2 {
@@ -4691,11 +4770,7 @@ fn unlock_with_hybrid_pq_tpm2(
     use luksbox_tpm::{SealedBlob, Tpm2Sealer};
 
     let header_src = header_path.unwrap_or(path);
-    let mut f =
-        luksbox_core::file_util::open_existing_read_no_follow_policy(header_src).map_err(estr)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes).map_err(estr)?;
-    drop(f);
+    let header_bytes = crate::sync_gui::read_header_src(header_src, path).map_err(estr)?;
     let header = Header::from_bytes(&header_bytes).map_err(estr)?;
     // Match BOTH the ML-KEM-768 and ML-KEM-1024 hybrid TPM slots.
     // The wrap-KEK derivation is identical for both KEM sizes (the
@@ -4719,9 +4794,12 @@ fn unlock_with_hybrid_pq_tpm2(
     let seed = seed_file::read(kyber_path, seed_pw.as_bytes())
         .map_err(|e| format!("read kyber seed: {e}"))?;
     // v3 vault-binding verification (see `read_for_vault` doc).
-    let entries =
-        hybrid_sidecar::read_for_vault(&hybrid_sidecar::sidecar_path(path), path, header_path)
-            .map_err(|e| format!("read hybrid sidecar: {e}"))?;
+    let entries = crate::sync_gui::read_hybrid_for_vault(
+        &hybrid_sidecar::sidecar_path(path),
+        path,
+        header_path,
+    )
+    .map_err(|e| format!("read hybrid sidecar: {e}"))?;
     let mut sealer =
         Tpm2Sealer::new().map_err(|e| format!("could not open local TPM 2.0 device: {e}"))?;
 
@@ -4761,7 +4839,7 @@ fn unlock_with_hybrid_pq_tpm2(
         // `Container::open` reports only UnlockFailed; keep the reason.
         let mut unseal_errs = luksbox_format::UnsealErrors::default();
         let mut unseal = |blob: &[u8]| unseal_errs.record(unseal_inner(blob));
-        match Container::open(
+        match crate::sync_gui::open_with_material(
             path,
             header_path,
             UnlockMaterial::HybridPqTpm2 {
@@ -4801,11 +4879,7 @@ fn unlock_with_hybrid_pq_tpm2_fido2(
     use luksbox_tpm::{SealedBlob, Tpm2Sealer};
 
     let header_src = header_path.unwrap_or(path);
-    let mut f =
-        luksbox_core::file_util::open_existing_read_no_follow_policy(header_src).map_err(estr)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes).map_err(estr)?;
-    drop(f);
+    let header_bytes = crate::sync_gui::read_header_src(header_src, path).map_err(estr)?;
     let header = Header::from_bytes(&header_bytes).map_err(estr)?;
     // Match BOTH 768 and 1024 hybrid-PQ-TPM-FIDO2 slot kinds. See
     // the comment in unlock_with_hybrid_pq_tpm2 above for why the
@@ -4822,9 +4896,12 @@ fn unlock_with_hybrid_pq_tpm2_fido2(
     let seed = seed_file::read(kyber_path, seed_pw.as_bytes())
         .map_err(|e| format!("read kyber seed: {e}"))?;
     // v3 vault-binding verification (see `read_for_vault` doc).
-    let entries =
-        hybrid_sidecar::read_for_vault(&hybrid_sidecar::sidecar_path(path), path, header_path)
-            .map_err(|e| format!("read hybrid sidecar: {e}"))?;
+    let entries = crate::sync_gui::read_hybrid_for_vault(
+        &hybrid_sidecar::sidecar_path(path),
+        path,
+        header_path,
+    )
+    .map_err(|e| format!("read hybrid sidecar: {e}"))?;
     let mut sealer =
         Tpm2Sealer::new().map_err(|e| format!("could not open local TPM 2.0 device: {e}"))?;
     let mut auth = make_fido2_authenticator();
@@ -4886,7 +4963,7 @@ fn unlock_with_hybrid_pq_tpm2_fido2(
             // `Container::open` reports only UnlockFailed; keep the reason.
             let mut unseal_errs = luksbox_format::UnsealErrors::default();
             let mut unseal = |blob: &[u8]| unseal_errs.record(unseal_inner(blob));
-            Container::open(
+            crate::sync_gui::open_with_material(
                 path,
                 header_path,
                 UnlockMaterial::HybridPqTpm2Fido2 {
@@ -4947,10 +5024,17 @@ pub fn inspect_slots(
     header_path: Option<&Path>,
 ) -> Result<Vec<(usize, SlotKind)>, String> {
     let src = header_path.unwrap_or(vault);
-    let mut f = File::open(src).map_err(|e| format!("open {}: {e}", src.display()))?;
-    let mut bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut bytes)
-        .map_err(|e| format!("read header: {e}"))?;
+    let bytes = if header_path.is_none() && crate::sync_gui::is_bundle(vault) {
+        // A sync bundle folder: its newest header object.
+        crate::sync_gui::read_header_src(vault, vault)
+            .map_err(|e| format!("read header of {}: {e}", vault.display()))?
+    } else {
+        let mut f = File::open(src).map_err(|e| format!("open {}: {e}", src.display()))?;
+        let mut bytes = [0u8; HEADER_SIZE];
+        f.read_exact(&mut bytes)
+            .map_err(|e| format!("read header: {e}"))?;
+        bytes
+    };
     let header = Header::from_bytes(&bytes).map_err(|e| format!("parse header: {e}"))?;
     Ok(header
         .keyslots
@@ -5184,16 +5268,13 @@ fn unlock_with_hybrid_pq_fido2(
     use luksbox_pq::seed_file;
 
     let header_src = header_path.unwrap_or(path);
-    let mut f =
-        luksbox_core::file_util::open_existing_read_no_follow_policy(header_src).map_err(estr)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes).map_err(estr)?;
-    drop(f);
+    let header_bytes = crate::sync_gui::read_header_src(header_src, path).map_err(estr)?;
     let header = Header::from_bytes(&header_bytes).map_err(estr)?;
 
     let seed = seed_file::read(kyber_path, seed_passphrase.as_bytes()).map_err(estr)?;
     let sidecar = hybrid_sidecar::sidecar_path(path);
-    let entries = hybrid_sidecar::read_for_vault(&sidecar, path, header_path).map_err(estr)?;
+    let entries =
+        crate::sync_gui::read_hybrid_for_vault(&sidecar, path, header_path).map_err(estr)?;
 
     let mut auth = make_fido2_authenticator();
     // Decapsulate every hybrid FIDO2 slot's ML-KEM half first, so one
@@ -5235,7 +5316,7 @@ fn unlock_with_hybrid_pq_fido2(
         Some(pin),
         |i, hmac_secret| {
             let (slot_idx, slot, pq_shared) = &slots[i];
-            Container::open(
+            crate::sync_gui::open_with_material(
                 path,
                 header_path,
                 UnlockMaterial::HybridPqFido2 {
@@ -5283,7 +5364,8 @@ fn unlock_with_hybrid_pq(
     // GUI surfaces a separate seed-pw field at unlock.
     let seed = seed_file::read(kyber_path, seed_pw.as_bytes()).map_err(estr)?;
     let sidecar = hybrid_sidecar::sidecar_path(path);
-    let entries = hybrid_sidecar::read_for_vault(&sidecar, path, header_path).map_err(estr)?;
+    let entries =
+        crate::sync_gui::read_hybrid_for_vault(&sidecar, path, header_path).map_err(estr)?;
     if entries.is_empty() {
         return Err("hybrid sidecar is empty".into());
     }
@@ -5299,7 +5381,7 @@ fn unlock_with_hybrid_pq(
                 continue;
             }
         };
-        match Container::open(
+        match crate::sync_gui::open_with_material(
             path,
             header_path,
             UnlockMaterial::HybridPqPassphrase {
@@ -5321,9 +5403,38 @@ pub fn put_file(vfs: &mut Vfs, local: &Path, inner: &str) -> Result<u64, String>
     if vfs.lookup(parent, &name).is_ok() {
         return Err(format!("{inner} already exists"));
     }
+    if is_open_vault_file(vfs, local) {
+        return Err(format!(
+            "{} is this vault's own file; it cannot be copied into itself",
+            local.display()
+        ));
+    }
     let n = copy_file_in(vfs, parent, &name, local)?;
     vfs.flush().map_err(estr)?;
     Ok(n)
+}
+
+/// Whether `local` is the open vault's own file. Importing it (a folder
+/// holding the vault dropped onto the browser) read the vault while every
+/// write made it longer: the copy never reached the end and filled the
+/// disk (the vault's lock is advisory on Unix). Windows refuses the read
+/// (the lock is mandatory there), so this only matters on Unix.
+fn is_open_vault_file(vfs: &Vfs, local: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(own) = vfs.container().data_file_identity()
+            && let Ok(m) = std::fs::metadata(local)
+        {
+            return (m.dev(), m.ino()) == own;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vfs, local);
+        false
+    }
 }
 
 /// Encrypt `local` into a new file `name` under `parent`. On a read or
@@ -5368,15 +5479,22 @@ pub struct PutSummary {
     /// cannot pull in files from outside the dropped tree or loop),
     /// sockets, FIFOs and device nodes.
     pub skipped: Vec<PathBuf>,
+    /// Entries left out because the vault folder already has that name,
+    /// or the vault does not accept the name (a backslash or a control
+    /// character, legal in Linux file names): `(local path, why)`. The
+    /// import goes on with the next entry; it used to stop at the first
+    /// one, and dropping the same folder again then stopped at once.
+    pub not_imported: Vec<(PathBuf, String)>,
     pub error: Option<String>,
 }
 
 /// Import local files and folders (e.g. dropped onto the browser)
 /// into the vault directory `inner_dir`. Folders are copied
-/// recursively. A name that already exists in the vault stops the
-/// import rather than being merged or overwritten. The vault is
-/// flushed once at the end, also after an error, so what the summary
-/// reports as imported is what is on disk.
+/// recursively. An entry whose name already exists in the vault is
+/// left out and reported (`not_imported`), never merged or overwritten,
+/// and the import goes on. The vault is flushed once at the end, also
+/// after an error, so what the summary reports as imported is what is
+/// on disk.
 pub fn put_paths(vfs: &mut Vfs, locals: &[PathBuf], inner_dir: &str) -> PutSummary {
     let mut sum = PutSummary::default();
     let r = vfs.lookup_path(inner_dir).map_err(estr).and_then(|parent| {
@@ -5408,9 +5526,19 @@ fn put_tree(
         return Ok(());
     }
     if vfs.lookup(parent, &name).is_ok() {
-        return Err(format!("{name} already exists in the vault folder"));
+        sum.not_imported
+            .push((local.to_path_buf(), "already in the vault folder".into()));
+        return Ok(());
+    }
+    if let Err(e) = luksbox_vfs::Vfs::check_new_name(&name) {
+        sum.not_imported.push((local.to_path_buf(), estr(e)));
+        return Ok(());
     }
     if ft.is_file() {
+        if is_open_vault_file(vfs, local) {
+            sum.skipped.push(local.to_path_buf());
+            return Ok(());
+        }
         sum.bytes += copy_file_in(vfs, parent, &name, local)?;
         sum.files += 1;
         return Ok(());
@@ -5427,6 +5555,33 @@ fn put_tree(
     children
         .iter()
         .try_for_each(|child| put_tree(vfs, dir, child, sum))
+}
+
+/// Remove `name` from the vault directory `parent`: a file, or a folder
+/// with everything in it. Returns how many entries were removed. Does
+/// not flush.
+pub fn remove_entry(
+    vfs: &mut Vfs,
+    parent: luksbox_vfs::FileId,
+    name: &str,
+    is_dir: bool,
+) -> Result<u64, String> {
+    if !is_dir {
+        vfs.unlink(parent, name).map_err(estr)?;
+        return Ok(1);
+    }
+    let dir = vfs.lookup(parent, name).map_err(estr)?;
+    let mut removed = 0u64;
+    for e in vfs.readdir(dir).map_err(estr)? {
+        removed += remove_entry(
+            vfs,
+            dir,
+            &e.name,
+            e.kind == luksbox_vfs::InodeKind::Directory,
+        )?;
+    }
+    vfs.rmdir(parent, name).map_err(estr)?;
+    Ok(removed + 1)
 }
 
 /// Move `name` from the vault directory `from_dir` into `to_dir`,
@@ -5459,22 +5614,85 @@ pub fn rename_entry(vfs: &mut Vfs, dir: &str, old: &str, new: &str) -> Result<()
     vfs.flush().map_err(estr)
 }
 
-/// Recursively extract `inner` (must be a directory) into `local`. Creates
-/// `local` if needed. Files are decrypted in 64 KiB chunks via `get_file`;
-/// subdirectories are walked depth-first. Returns total decrypted-byte
-/// count across every file written.
-pub fn get_dir_recursive(vfs: &mut Vfs, inner: &str, local: &Path) -> Result<u64, String> {
+/// What an extract wrote.
+#[derive(Debug, Default)]
+pub struct Extracted {
+    /// Decrypted bytes written.
+    pub bytes: u64,
+    /// Vault paths left out, with the reason: names this system cannot
+    /// create (Windows: `:`, `?`, `*`, reserved device names, ...) and,
+    /// on Windows, symbolic links.
+    pub skipped: Vec<(String, &'static str)>,
+}
+
+/// Recursively extract `inner` (must be a directory) into `local`, a new
+/// folder: like the command line's `get` of a folder, nothing that
+/// already exists is followed, merged into or replaced (`local` itself,
+/// any folder or file inside it). Files are decrypted via
+/// `get_file_as`; subdirectories are walked depth-first. An entry this
+/// system cannot name is skipped and reported (a vault made on Linux may
+/// hold `12:30.log`; it used to abort a whole export on Windows).
+pub fn get_dir_recursive(vfs: &mut Vfs, inner: &str, local: &Path) -> Result<Extracted, String> {
+    let id = vfs.lookup_path(inner).map_err(estr)?;
+    if vfs.stat(id).map_err(estr)?.kind != InodeKind::Directory {
+        return Err(format!("{} is not a directory", display_name(inner)));
+    }
+    let mut out = Extracted::default();
+    make_export_dir(local)?;
+    get_dir_into(vfs, inner, local, &mut out)?;
+    Ok(out)
+}
+
+/// A new folder of an export, mode 0700 on Unix (the plaintext in it is
+/// not world-readable under a default 022 umask). Not recursive and
+/// never through a link: anything already at `dir`, a symlink planted
+/// after the caller's check included, makes the export stop.
+fn make_export_dir(dir: &Path) -> Result<(), String> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir).map_err(|e| {
+        let shown = display_name(&dir.display().to_string());
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "{shown} already exists: refusing to extract into it (the vault may hold two \
+                 names this file system treats as the same, such as Photos and photos)"
+            )
+        } else {
+            format!("{shown}: {e}")
+        }
+    })
+}
+
+fn get_dir_into(
+    vfs: &mut Vfs,
+    inner: &str,
+    local: &Path,
+    out: &mut Extracted,
+) -> Result<(), String> {
     let id = vfs.lookup_path(inner).map_err(estr)?;
     let st = vfs.stat(id).map_err(estr)?;
     if st.kind != InodeKind::Directory {
-        return Err(format!("{inner} is not a directory"));
+        return Err(format!("{} is not a directory", display_name(inner)));
     }
-    // Extracted directories are mode 0700 on Unix so the plaintext
-    // they contain isn't world-readable under a default 022 umask.
-    luksbox_core::file_util::secure_create_dir_all(local).map_err(estr)?;
     let entries = vfs.readdir(id).map_err(estr)?;
-    let mut total = 0u64;
     for ent in entries {
+        let inner_child = if inner == "/" {
+            format!("/{}", ent.name)
+        } else {
+            format!("{}/{}", inner.trim_end_matches('/'), ent.name)
+        };
+        // A name that is fine in the vault but not on this system: left
+        // out and reported. Traversal-shaped names still abort below.
+        if !is_traversal_name(&ent.name)
+            && let Some(why) = host_cannot_name(&ent.name)
+        {
+            out.skipped.push((inner_child, why));
+            continue;
+        }
         // Zip-slip / tar-slip defense-in-depth. luksbox-vfs's
         // `validate_name` already rejects `/`, `\`, NUL, `.`, `..`
         // and over-long names both at create-time AND at metadata-
@@ -5502,21 +5720,17 @@ pub fn get_dir_recursive(vfs: &mut Vfs, inner: &str, local: &Path) -> Result<u64
                 "vault contains an entry name that would escape the destination \
                  directory ('{}'); refusing to extract. This indicates a corrupt \
                  or maliciously-constructed vault.",
-                ent.name
+                display_name(&ent.name)
             ));
         }
-        let inner_child = if inner == "/" {
-            format!("/{}", ent.name)
-        } else {
-            format!("{}/{}", inner.trim_end_matches('/'), ent.name)
-        };
         let local_child = local.join(&ent.name);
         match ent.kind {
             InodeKind::File => {
-                total += get_file(vfs, &inner_child, &local_child)?;
+                out.bytes += get_file_as(vfs, &inner_child, &local_child, ExportCommit::CreateNew)?;
             }
             InodeKind::Directory => {
-                total += get_dir_recursive(vfs, &inner_child, &local_child)?;
+                make_export_dir(&local_child)?;
+                get_dir_into(vfs, &inner_child, &local_child, out)?;
             }
             InodeKind::Symlink => {
                 // Symlinks: re-create on the host filesystem with
@@ -5549,30 +5763,47 @@ pub fn get_dir_recursive(vfs: &mut Vfs, inner: &str, local: &Path) -> Result<u64
                     || target.contains("..")
                 {
                     return Err(format!(
-                        "vault contains a symlink with an escape target ('{target}'); \
-                         refusing to materialise"
+                        "vault contains a symlink with an escape target ('{}'); \
+                         refusing to materialise",
+                        display_name(&target)
                     ));
                 }
                 #[cfg(unix)]
                 {
+                    // Fails on anything already there (EEXIST): never
+                    // replaces a file the export just wrote.
                     if let Err(e) = std::os::unix::fs::symlink(&target, &local_child) {
                         return Err(format!(
                             "failed to materialise symlink {}: {e}",
-                            local_child.display()
+                            display_name(&local_child.display().to_string())
                         ));
                     }
                 }
                 #[cfg(not(unix))]
                 {
-                    return Err(format!(
-                        "vault contains a symlink ({inner_child}) but this host \
-                         does not support symlink creation in the extract path"
-                    ));
+                    out.skipped
+                        .push((inner_child, "symbolic link; not created on this system"));
                 }
             }
         }
     }
-    Ok(total)
+    Ok(())
+}
+
+/// Empty, `.`, `..` or a name holding a path separator: never valid in a
+/// well-formed vault, so an extract refuses it rather than skipping it.
+fn is_traversal_name(name: &str) -> bool {
+    name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\'])
+}
+
+/// Why this system cannot create a file called `name`, if it cannot.
+/// Only Windows restricts names beyond the vault's own rules.
+pub(crate) fn host_cannot_name(name: &str) -> Option<&'static str> {
+    if cfg!(windows) {
+        luksbox_core::file_util::windows_name_problem(name)
+    } else {
+        None
+    }
 }
 
 /// Returns true if joining `name` to a directory path could possibly
@@ -5832,25 +6063,189 @@ mod related_vault_files_tests {
     }
 }
 
+/// How an extracted file may land at its destination.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExportCommit {
+    /// The file the user picked in the save dialog: a file already there
+    /// is replaced, in one step once the copy is complete.
+    Replace,
+    /// An entry of a folder export: never replaces anything (fails
+    /// closed, as the command line's `get` of a folder does). On a
+    /// case-insensitive file system (APFS, NTFS) a vault holding `A.txt`
+    /// and `a.txt` otherwise kept only the second, silently.
+    CreateNew,
+}
+
+/// Extract the file `inner` to `local` (the file the user picked; an
+/// existing file there is replaced once the copy is complete).
 pub fn get_file(vfs: &mut Vfs, inner: &str, local: &Path) -> Result<u64, String> {
+    get_file_as(vfs, inner, local, ExportCommit::Replace)
+}
+
+/// The decrypted bytes go to a `.luksbox-export-<pid>-<ns>.part` file
+/// created next to the destination the way the command line's `get`
+/// creates its output (R13-01: the parent folder resolved once, the file
+/// opened relative to it without following a link, mode 0600 on Unix,
+/// system folders refused), then committed under its name: replacing
+/// (`Replace`) or never replacing (`CreateNew`). The part file is removed
+/// on every error; one left behind by a process killed mid-copy is
+/// removed by the next export into that folder
+/// (`sweep_stale_export_parts`).
+fn get_file_as(
+    vfs: &mut Vfs,
+    inner: &str,
+    local: &Path,
+    commit: ExportCommit,
+) -> Result<u64, String> {
     let id = vfs.lookup_path(inner).map_err(estr)?;
     let st = vfs.stat(id).map_err(estr)?;
     if st.kind != InodeKind::File {
-        return Err(format!("{inner} is not a file"));
+        return Err(format!("{} is not a file", display_name(inner)));
     }
-    // Mode 0600 on Unix - extracted plaintext stays owner-only.
-    let mut dst = luksbox_core::file_util::secure_create_or_truncate(local).map_err(estr)?;
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut offset = 0u64;
-    while offset < st.size {
-        let n = vfs.read(id, offset, &mut buf).map_err(estr)?;
-        if n == 0 {
-            break;
+    if is_open_vault_file(vfs, local) {
+        return Err(format!(
+            "{} is this vault's own file; pick another destination",
+            local.display()
+        ));
+    }
+    let parent = local
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = local
+        .file_name()
+        .ok_or_else(|| format!("{} has no file name", local.display()))?;
+    // Unix: the canonical parent, so the part file and the commit name
+    // the folder `secure_create_or_truncate` checked. Windows refuses
+    // any reparse point on the way instead and keeps the path as given.
+    #[cfg(unix)]
+    let dir = parent
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", parent.display()))?;
+    #[cfg(not(unix))]
+    let dir = parent.to_path_buf();
+    let dest = dir.join(name);
+    if commit == ExportCommit::CreateNew && dest.symlink_metadata().is_ok() {
+        return Err(export_collision(&dest));
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    sweep_stale_export_parts(&dir);
+    let part = dir.join(format!(
+        ".luksbox-export-{}-{stamp}.part",
+        std::process::id()
+    ));
+    let mut dst = luksbox_core::file_util::secure_create_or_truncate(&part).map_err(estr)?;
+    let copied = (|| -> Result<u64, String> {
+        let mut buf = zeroize::Zeroizing::new(vec![0u8; 1 << 20]);
+        let mut offset = 0u64;
+        while offset < st.size {
+            let n = vfs.read(id, offset, &mut buf).map_err(estr)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n]).map_err(estr)?;
+            offset += n as u64;
         }
-        dst.write_all(&buf[..n]).map_err(estr)?;
-        offset += n as u64;
+        dst.sync_all().map_err(estr)?;
+        Ok(offset)
+    })();
+    drop(dst);
+    let done = copied.and_then(|n| commit_export(&part, &dest, commit).map(|()| n));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
     }
-    Ok(offset)
+    done
+}
+
+/// Remove the part files (decrypted plaintext, owner-only) that an
+/// export killed mid-copy left in `dir`: exactly our name pattern
+/// (`.luksbox-export-<pid>-<digits>.part`), a regular file (never through
+/// a link) owned by this user, written by a process that no longer runs.
+/// A part of a live process, ours or another's, is left alone. Each
+/// folder is looked at once per run.
+#[cfg(unix)]
+fn sweep_stale_export_parts(dir: &Path) {
+    use std::os::unix::fs::MetadataExt as _;
+    static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    match SWEPT.lock() {
+        Ok(mut done) if !done.iter().any(|d| d == dir) => done.push(dir.to_path_buf()),
+        _ => return,
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(".luksbox-export-"))
+            .and_then(|n| n.strip_suffix(".part"))
+            .and_then(|n| n.split_once('-'))
+            .filter(|(pid, ns)| {
+                !pid.is_empty()
+                    && !ns.is_empty()
+                    && pid.bytes().all(|b| b.is_ascii_digit())
+                    && ns.bytes().all(|b| b.is_ascii_digit())
+            })
+            .and_then(|(pid, _)| pid.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        if pid <= 0 || pid as u32 == std::process::id() {
+            continue;
+        }
+        // SAFETY: signal 0 only checks that the process exists.
+        let gone = unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        let path = dir.join(&name);
+        let ours = std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_type().is_file() && m.uid() == uid);
+        if gone && ours {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Put the complete part file in place under `dest`.
+fn commit_export(part: &Path, dest: &Path, commit: ExportCommit) -> Result<(), String> {
+    match commit {
+        ExportCommit::Replace => std::fs::rename(part, dest).map_err(estr),
+        ExportCommit::CreateNew => {
+            // `link` never replaces (EEXIST for anything at `dest`, a
+            // symlink included) and never follows a link there.
+            match std::fs::hard_link(part, dest) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(part);
+                    Ok(())
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(export_collision(dest))
+                }
+                // A file system without hard links (FAT / exFAT drives):
+                // check, then rename.
+                Err(_) => {
+                    if dest.symlink_metadata().is_ok() {
+                        return Err(export_collision(dest));
+                    }
+                    std::fs::rename(part, dest).map_err(estr)
+                }
+            }
+        }
+    }
+}
+
+fn export_collision(dest: &Path) -> String {
+    format!(
+        "{} already exists: refusing to replace it (the vault may hold two names this file \
+         system treats as the same, such as A.txt and a.txt)",
+        display_name(&dest.display().to_string())
+    )
 }
 
 pub fn split_parent_name(vfs: &Vfs, p: &str) -> Result<(luksbox_vfs::FileId, String), String> {
@@ -5866,6 +6261,18 @@ pub fn split_parent_name(vfs: &Vfs, p: &str) -> Result<(luksbox_vfs::FileId, Str
     Ok((parent_id, name.to_string()))
 }
 
+/// Operations a sync bundle does not support yet (the same list as the
+/// command line refuses): they need the vault as files.
+fn refuse_bundle(vfs: &Vfs, what: &str) -> Result<(), String> {
+    if vfs.container().is_external() {
+        return Err(format!(
+            "{what} is not available for a sync bundle yet (export it to a .lbx, do it \
+             there, and convert again)"
+        ));
+    }
+    Ok(())
+}
+
 // ---- panic-destroy --------------------------------------------------------
 
 pub fn panic_destroy(
@@ -5874,6 +6281,13 @@ pub fn panic_destroy(
     wipe_data: bool,
 ) -> Result<(), String> {
     use luksbox_core::file_util::{RecoveryMirrors, secure_open_existing_no_follow};
+    if crate::sync_gui::is_bundle(vault) {
+        return Err(
+            "panic is not available for a sync bundle yet: delete the bundle \
+                    folder (and empty the sync service's trash) instead"
+                .into(),
+        );
+    }
     // No-follow opens for both targets BEFORE any write, closing
     // the TOCTOU window where a symlink swap in the parent dir
     // could redirect the random-bytes overwrite to an arbitrary
@@ -6412,33 +6826,49 @@ pub fn enroll_hybrid_pq_tpm2_fido2_deniable(
 /// a create path just produced (every create path funnels through this,
 /// so the individual creators stay untouched). An attached anchor is
 /// advanced to the new header generation by the upgrade itself.
+///
+/// A failure here does not fail the create: the vault exists and is
+/// opened as usual, with `create_warning` telling the user what to redo
+/// (it used to be reported as a create error, so the new vault was
+/// neither opened nor added to Recent).
 pub fn apply_header_v3(mut opened: OpenedVault, header_v3: bool) -> Result<OpenedVault, String> {
-    if header_v3 {
-        opened.vfs.upgrade_header_to_v3().map_err(|e| {
+    if header_v3 && let Err(e) = opened.vfs.upgrade_header_to_v3() {
+        add_create_warning(
+            &mut opened,
             format!(
-                "vault created, but switching it to header format v3 failed: {e}. The vault \
-                 is usable as is; retry from Manage keyslots > Upgrade header."
-            )
-        })?;
+                "vault created, but switching it to header format v3 failed: {e}. \
+                 Retry from Manage keyslots > Upgrade header."
+            ),
+        );
     }
     Ok(opened)
 }
 
-/// Set the new vault's maximum size (0 = unlimited) and save it.
+/// Set the new vault's maximum size (0 = unlimited) and save it. As for
+/// `apply_header_v3`, a failure is a warning on a vault that was created.
 pub fn apply_max_size(mut opened: OpenedVault, max_size: u64) -> Result<OpenedVault, String> {
-    if max_size != 0 {
-        opened
+    if max_size != 0
+        && let Err(e) = opened
             .vfs
             .set_max_vault_size(max_size)
             .and_then(|()| opened.vfs.flush())
-            .map_err(|e| {
-                format!(
-                    "vault created, but setting its maximum size failed: {e}. The vault is \
-                     usable as is; set the size again from Vault size."
-                )
-            })?;
+    {
+        add_create_warning(
+            &mut opened,
+            format!(
+                "vault created, but setting its maximum size failed: {e}. Set it again \
+                 from Vault size."
+            ),
+        );
     }
     Ok(opened)
+}
+
+fn add_create_warning(opened: &mut OpenedVault, warning: String) {
+    opened.create_warning = Some(match opened.create_warning.take() {
+        Some(prev) => format!("{prev}\n{warning}"),
+        None => warning,
+    });
 }
 
 /// R15-D1: switch the open vault to header format v3. `Ok(false)` if it
@@ -6623,6 +7053,7 @@ pub fn enroll_hybrid_pq_sep(
     seed_pw: &str,
     kem_size: u16,
 ) -> Result<usize, String> {
+    refuse_bundle(vfs, "adding a post-quantum keyslot")?;
     use luksbox_core::SlotKind;
     use luksbox_format::hybrid_sidecar::{self, HybridEntry};
     use luksbox_pq::{PqParams, encapsulate_with, keygen_with, seed_file};
@@ -6951,6 +7382,7 @@ pub fn enroll_hybrid_pq_tpm2(
     seed_pw: &str,
     kem_size: u16,
 ) -> Result<usize, String> {
+    refuse_bundle(vfs, "adding a post-quantum keyslot")?;
     use luksbox_format::hybrid_sidecar::{self, HybridEntry};
     use luksbox_pq::{PqParams, encapsulate_with, keygen_with, seed_file};
     use luksbox_tpm::Tpm2Sealer;
@@ -7085,6 +7517,7 @@ pub fn enroll_hybrid_pq_tpm2_fido2(
     fido2_pin: &str,
     kem_size: u16,
 ) -> Result<usize, String> {
+    refuse_bundle(vfs, "adding a post-quantum keyslot")?;
     use luksbox_fido2::{Fido2Authenticator, RP_ID, random_user_handle};
     use luksbox_format::hybrid_sidecar::{self, HybridEntry};
     use luksbox_pq::{PqParams, encapsulate_with, keygen_with, seed_file};
@@ -7239,11 +7672,7 @@ fn unlock_with_tpm2_pin(
     use luksbox_tpm::{SealedBlob, Tpm2Sealer};
 
     let header_src = header_path.unwrap_or(path);
-    let mut f =
-        luksbox_core::file_util::open_existing_read_no_follow_policy(header_src).map_err(estr)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes).map_err(estr)?;
-    drop(f);
+    let header_bytes = crate::sync_gui::read_header_src(header_src, path).map_err(estr)?;
     let header = Header::from_bytes(&header_bytes).map_err(estr)?;
     if !header
         .keyslots
@@ -7278,7 +7707,7 @@ fn unlock_with_tpm2_pin(
     // `Container::open` reports only UnlockFailed; keep the reason.
     let mut unseal_errs = luksbox_format::UnsealErrors::default();
     let mut unseal = |blob: &[u8]| unseal_errs.record(unseal_inner(blob));
-    Container::open(
+    crate::sync_gui::open_with_material(
         path,
         header_path,
         UnlockMaterial::Tpm2 {
@@ -7337,11 +7766,15 @@ pub fn find_deniable_slots(
     })
 }
 
-pub fn revoke_keyslot(vfs: &mut Vfs, slot: usize) -> Result<(), String> {
+/// Revoke a keyslot. On a sync bundle the revocation is only partial
+/// (R16-17): returns the warning to show then, `None` for a vault file.
+pub fn revoke_keyslot(vfs: &mut Vfs, slot: usize) -> Result<Option<&'static str>, String> {
     let cont = vfs.container_mut();
     cont.revoke_slot(slot).map_err(estr)?;
     cont.persist_header().map_err(estr)?;
-    Ok(())
+    Ok(cont
+        .is_external()
+        .then_some(crate::sync_gui::BUNDLE_REVOKE_WARNING))
 }
 
 /// Crash-safe master-volume-key rotation for vaults whose every
@@ -7368,6 +7801,7 @@ pub fn rotate_mvk_passphrase_only(
     creds: Vec<(usize, zeroize::Zeroizing<String>)>,
     kdf: KdfStrength,
 ) -> Result<(), String> {
+    refuse_bundle(vfs, "rotating the master key")?;
     // Deniable vaults route through the deniable-specific rotation
     // path: their slot envelopes don't live in `header.keyslots`
     // (synthetic header is all Empty), and the full rotation has to
@@ -7481,7 +7915,57 @@ pub fn rotate_mvk_passphrase_only(
 /// user picks the right one. (Note: this is a latent issue for the
 /// envelope-only rewrap too -- adding a real-time verification step
 /// during rotation is on the roadmap.)
+/// Deniable rotation re-wraps the unlocked slot with the passphrase the
+/// user types, and nothing in the format checks it: a typo would lock
+/// the vault for good. Check first that it opens that slot today, as a
+/// passphrase-only slot, under one of the KDF presets, and return that
+/// preset: the new wrap keeps it, so the vault unlocks exactly as before.
+/// Reads the slot table from the file (no lock needed, nothing written).
+pub fn verify_deniable_rotation_passphrase(
+    vfs: &Vfs,
+    passphrase: &str,
+) -> Result<KdfStrength, String> {
+    let c = vfs.container();
+    let slot = c
+        .deniable_unlocked_slot()
+        .ok_or("this deniable vault has no unlocked-slot index; reopen it")?;
+    let path = c.vault_path().to_path_buf();
+    let cipher = c.header.cipher_suite;
+    for kdf in [
+        KdfStrength::Interactive,
+        KdfStrength::Moderate,
+        KdfStrength::Sensitive,
+    ] {
+        if let Ok(slots) = identify_deniable_slots(&path, passphrase, cipher, kdf)
+            && slots.iter().any(|&(i, tag)| {
+                i == slot && tag == luksbox_core::deniable::DeniableKindTag::Passphrase
+            })
+        {
+            return Ok(kdf);
+        }
+    }
+    Err(format!(
+        "this passphrase does not open slot {slot}, the one this vault was unlocked with \
+         (passphrase alone, standard KDF strength); nothing was changed"
+    ))
+}
+
 fn rotate_mvk_deniable_passphrase_only(
+    vfs: &mut Vfs,
+    creds: Vec<(usize, zeroize::Zeroizing<String>)>,
+    _kdf: KdfStrength,
+) -> Result<(), String> {
+    let pass = creds
+        .first()
+        .map(|(_, p)| p.clone())
+        .ok_or("no passphrase given")?;
+    let kdf = verify_deniable_rotation_passphrase(vfs, &pass)?;
+    rotate_mvk_deniable_verified(vfs, creds, kdf)
+}
+
+/// The deniable rotation, once `verify_deniable_rotation_passphrase`
+/// accepted the passphrase and found its KDF preset.
+pub fn rotate_mvk_deniable_verified(
     vfs: &mut Vfs,
     creds: Vec<(usize, zeroize::Zeroizing<String>)>,
     kdf: KdfStrength,
@@ -7553,6 +8037,7 @@ pub fn enroll_hybrid_pq_passphrase(
     seed_pw: &str,
     kem_size: u16,
 ) -> Result<usize, String> {
+    refuse_bundle(vfs, "adding a post-quantum keyslot")?;
     use luksbox_format::hybrid_sidecar::{self, HybridEntry};
     use luksbox_pq::{PqParams, encapsulate_with, keygen_with, seed_file};
 
@@ -7663,6 +8148,7 @@ pub fn enroll_hybrid_pq_fido2(
     seed_pw: &str,
     kem_size: u16,
 ) -> Result<usize, String> {
+    refuse_bundle(vfs, "adding a post-quantum keyslot")?;
     use luksbox_fido2::{Fido2Authenticator, RP_ID, random_user_handle};
     use luksbox_format::hybrid_sidecar::{self, HybridEntry};
     use luksbox_pq::{PqParams, encapsulate_with, keygen_with, seed_file};
@@ -8128,7 +8614,7 @@ mod browser_ops_tests {
     }
 
     #[test]
-    fn put_paths_stops_on_existing_name_and_keeps_earlier_imports() {
+    fn put_paths_skips_an_existing_name_and_imports_the_rest() {
         let tmp = tempfile::tempdir().unwrap();
         let a = tmp.path().join("a.txt");
         let b = tmp.path().join("b.txt");
@@ -8139,15 +8625,19 @@ mod browser_ops_tests {
         let id = vfs.create(root, "b.txt").unwrap();
         vfs.write(id, 0, b"old b").unwrap();
 
-        let sum = put_paths(&mut vfs, &[a.clone(), b.clone()], "/");
-        assert!(sum.error.unwrap().contains("b.txt already exists"));
+        // b.txt first: the clash used to stop the import there.
+        let sum = put_paths(&mut vfs, &[b.clone(), a.clone()], "/");
+        assert!(sum.error.is_none(), "{:?}", sum.error);
         assert_eq!(sum.files, 1);
+        assert_eq!(sum.not_imported.len(), 1);
+        assert_eq!(sum.not_imported[0].0, b);
+        assert!(sum.not_imported[0].1.contains("already"));
         // The clash neither overwrote nor merged the existing file.
         assert_eq!(read_all(&mut vfs, "/b.txt"), b"old b");
         drop(vfs);
 
-        // a.txt was flushed despite the error.
-        let cont = Container::open(
+        // a.txt, after the clash, is imported and on disk.
+        let cont = crate::sync_gui::open_with_material(
             &tmp.path().join("v.lbx"),
             None,
             UnlockMaterial::Passphrase(PASS),
@@ -8197,6 +8687,212 @@ mod browser_ops_tests {
         assert!(move_entry(&mut vfs, "/", "docs", "/docs").is_err());
         assert!(move_entry(&mut vfs, "/", "docs", "/docs/sub").is_err());
         assert!(vfs.lookup_path("/docs/c.txt").is_ok());
+    }
+
+    fn put(vfs: &mut Vfs, dir: &str, name: &str, body: &[u8]) {
+        let parent = vfs.lookup_path(dir).unwrap();
+        let id = vfs.create(parent, name).unwrap();
+        vfs.write(id, 0, body).unwrap();
+    }
+
+    fn part_files(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".luksbox-export-"))
+            .collect()
+    }
+
+    /// A part file a killed export left (plaintext) is removed by the
+    /// next export into that folder; one of a live process, a link with
+    /// the same name pattern and its target, and other files are not.
+    #[cfg(unix)]
+    #[test]
+    fn a_part_file_left_by_a_killed_export_is_removed_by_the_next_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vfs = new_vfs(tmp.path());
+        put(&mut vfs, "/", "a.txt", b"exported");
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        // A process that ran and is gone, and one that runs.
+        let mut dead = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let dead_pid = dead.id();
+        dead.wait().unwrap();
+        let mut live = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let stale = out.join(format!(".luksbox-export-{dead_pid}-123.part"));
+        let running = out.join(format!(".luksbox-export-{}-456.part", live.id()));
+        let target = out.join("target.bin");
+        let link = out.join(format!(".luksbox-export-{dead_pid}-789.part"));
+        std::fs::write(&stale, b"leftover plaintext").unwrap();
+        std::fs::write(&running, b"in progress").unwrap();
+        std::fs::write(&target, b"not ours to delete").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::fs::write(out.join(".luksbox-export-notapid.part"), b"x").unwrap();
+
+        super::get_file(&mut vfs, "/a.txt", &out.join("a.txt")).unwrap();
+        let _ = live.kill();
+        let _ = live.wait();
+
+        assert!(!stale.exists(), "the stale part file is still there");
+        assert!(running.exists(), "a live export's part file was removed");
+        assert!(link.symlink_metadata().is_ok(), "a link was removed");
+        assert_eq!(std::fs::read(&target).unwrap(), b"not ours to delete");
+        assert!(out.join(".luksbox-export-notapid.part").exists());
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"exported");
+    }
+
+    /// F5: an entry of a folder export never replaces what is there (a
+    /// vault holding A.txt and a.txt on a case-insensitive file system),
+    /// and the part file is gone afterwards.
+    #[test]
+    fn folder_export_entries_never_replace_existing_files() {
+        use super::{ExportCommit, commit_export, get_file_as};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vfs = new_vfs(tmp.path());
+        let root = vfs.lookup_path("/").unwrap();
+        vfs.mkdir(root, "d").unwrap();
+        put(&mut vfs, "/d", "a.txt", b"from the vault");
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("a.txt"), b"keep me").unwrap();
+
+        let e = get_file_as(
+            &mut vfs,
+            "/d/a.txt",
+            &out.join("a.txt"),
+            ExportCommit::CreateNew,
+        )
+        .unwrap_err();
+        assert!(e.contains("already exists"), "{e}");
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"keep me");
+        assert!(part_files(&out).is_empty());
+
+        // The commit itself fails closed too (a file that appeared while
+        // the copy ran).
+        let part = out.join(".luksbox-export-test.part");
+        std::fs::write(&part, b"new").unwrap();
+        let e = commit_export(&part, &out.join("a.txt"), ExportCommit::CreateNew).unwrap_err();
+        assert!(e.contains("already exists"), "{e}");
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"keep me");
+        commit_export(&part, &out.join("b.txt"), ExportCommit::CreateNew).unwrap();
+        assert_eq!(std::fs::read(out.join("b.txt")).unwrap(), b"new");
+        assert!(part_files(&out).is_empty());
+    }
+
+    /// F5: two names one file system treats as the same: the export
+    /// stops instead of keeping only the second.
+    #[test]
+    fn folder_export_stops_on_names_the_file_system_folds_together() {
+        let tmp = tempfile::tempdir().unwrap();
+        let probe = tmp.path().join("Probe");
+        std::fs::write(&probe, b"").unwrap();
+        let case_insensitive = tmp.path().join("probe").exists();
+        let mut vfs = new_vfs(tmp.path());
+        let root = vfs.lookup_path("/").unwrap();
+        vfs.mkdir(root, "c").unwrap();
+        put(&mut vfs, "/c", "A.txt", b"upper");
+        put(&mut vfs, "/c", "a.txt", b"lower");
+        let dest = tmp.path().join("c");
+        let r = super::get_dir_recursive(&mut vfs, "/c", &dest);
+        if case_insensitive {
+            let e = r.unwrap_err();
+            assert!(e.contains("already exists"), "{e}");
+            // The first one extracted is intact, not replaced.
+            let names: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().collect();
+            assert_eq!(names.len(), 1, "{names:?}");
+            let body = std::fs::read(names[0].path()).unwrap();
+            assert!(body == b"upper" || body == b"lower");
+        } else {
+            r.unwrap();
+            assert_eq!(std::fs::read(dest.join("A.txt")).unwrap(), b"upper");
+            assert_eq!(std::fs::read(dest.join("a.txt")).unwrap(), b"lower");
+        }
+        assert!(part_files(&dest).is_empty());
+    }
+
+    /// F5: the file picked in the save dialog is replaced in one step,
+    /// never written through a link there, and a failed export leaves
+    /// no part file.
+    #[test]
+    fn top_level_export_replaces_atomically_and_cleans_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vfs = new_vfs(tmp.path());
+        put(&mut vfs, "/", "a.txt", b"new content");
+        let out = tmp.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("a.txt"), b"old").unwrap();
+        assert_eq!(
+            super::get_file(&mut vfs, "/a.txt", &out.join("a.txt")).unwrap(),
+            11
+        );
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"new content");
+        assert!(part_files(&out).is_empty());
+
+        // A folder at the destination: the commit fails, nothing is left.
+        std::fs::create_dir(out.join("dir")).unwrap();
+        assert!(super::get_file(&mut vfs, "/a.txt", &out.join("dir")).is_err());
+        assert!(out.join("dir").is_dir());
+        assert!(part_files(&out).is_empty());
+
+        #[cfg(unix)]
+        {
+            let victim = tmp.path().join("victim");
+            std::fs::write(&victim, b"untouched").unwrap();
+            std::os::unix::fs::symlink(&victim, out.join("link")).unwrap();
+            super::get_file(&mut vfs, "/a.txt", &out.join("link")).unwrap();
+            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+            assert!(
+                !std::fs::symlink_metadata(out.join("link"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+
+    /// F5: a folder export makes its folder itself and refuses one that
+    /// exists, or a link planted where it goes.
+    #[test]
+    fn folder_export_refuses_an_existing_destination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vfs = new_vfs(tmp.path());
+        let root = vfs.lookup_path("/").unwrap();
+        vfs.mkdir(root, "d").unwrap();
+        put(&mut vfs, "/d", "a.txt", b"x");
+        let existing = tmp.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        let e = super::get_dir_recursive(&mut vfs, "/d", &existing).unwrap_err();
+        assert!(e.contains("already exists"), "{e}");
+        assert_eq!(std::fs::read_dir(&existing).unwrap().count(), 0);
+        #[cfg(unix)]
+        {
+            let elsewhere = tmp.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, tmp.path().join("planted")).unwrap();
+            let e =
+                super::get_dir_recursive(&mut vfs, "/d", &tmp.path().join("planted")).unwrap_err();
+            assert!(e.contains("already exists"), "{e}");
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        }
+        // A new folder works, owner-only on Unix.
+        let fresh = tmp.path().join("fresh");
+        super::get_dir_recursive(&mut vfs, "/d", &fresh).unwrap();
+        assert_eq!(std::fs::read(fresh.join("a.txt")).unwrap(), b"x");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            let fmode = std::fs::metadata(fresh.join("a.txt"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(fmode & 0o777, 0o600);
+        }
     }
 }
 
@@ -8631,5 +9327,89 @@ mod deniable_keyslots_tests {
             .unwrap();
         let e = find_deniable_slots(snapshot, "weak", KdfStrength::Interactive).unwrap_err();
         assert!(e.contains("no slot opens"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod create_warning_tests {
+    use super::*;
+
+    /// A maximum size the new vault cannot honour does not fail the
+    /// create: the vault comes back open, with a warning saying what to
+    /// redo (it used to be reported as a create error, and the vault was
+    /// neither opened nor added to Recent).
+    #[test]
+    fn a_failed_size_step_is_a_warning_on_an_open_vault() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = CreateOpts {
+            path: tmp.path().join("v.lbx"),
+            header_path: None,
+            cipher: CipherSuite::Aes256GcmSiv,
+            kind: SlotKindArg::Passphrase,
+            passphrase: Some(Zeroizing::new("correct horse".into())),
+            backup_passphrase: None,
+            pin: None,
+            pad_files: false,
+            hide_sizes: false,
+            anchor_path: None,
+            enable_recovery_passphrase: false,
+            hybrid_kyber_path: None,
+            hybrid_seed_pw: None,
+            kdf: KdfStrength::Interactive,
+            use_deniable: false,
+            use_v3_format: true,
+            header_v3: true,
+            max_size: 1,
+        };
+        let mut opened = create_vault(opts)
+            .and_then(|o| apply_header_v3(o, true))
+            .and_then(|o| apply_max_size(o, 1))
+            .expect("the create itself succeeded");
+        let w = opened.create_warning.take().expect("a warning");
+        assert!(w.contains("maximum size failed"), "{w}");
+        assert_eq!(opened.vfs.max_vault_size(), 0);
+        put_file_bytes(&mut opened.vfs, "/still-usable.txt", b"ok");
+        opened.vfs.flush().unwrap();
+    }
+
+    /// F8: a sidecar left next to the vault path by another vault makes
+    /// the create refuse (before anything is written), and it survives:
+    /// the clean-up of a failed create only removes what it made.
+    #[test]
+    fn a_stale_sidecar_is_refused_and_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("v.lbx");
+        let stale = tmp.path().join("v.lbx.meta-bak");
+        std::fs::write(&stale, b"another vault's mirror").unwrap();
+        let opts = CreateOpts {
+            path: path.clone(),
+            header_path: None,
+            cipher: CipherSuite::Aes256GcmSiv,
+            kind: SlotKindArg::Passphrase,
+            passphrase: Some(Zeroizing::new("correct horse".into())),
+            backup_passphrase: None,
+            pin: None,
+            pad_files: false,
+            hide_sizes: false,
+            anchor_path: None,
+            enable_recovery_passphrase: false,
+            hybrid_kyber_path: None,
+            hybrid_seed_pw: None,
+            kdf: KdfStrength::Interactive,
+            use_deniable: false,
+            use_v3_format: true,
+            header_v3: true,
+            max_size: 0,
+        };
+        let e = create_vault(opts).err().expect("refused");
+        assert!(e.contains("v.lbx.meta-bak already exists"), "{e}");
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&stale).unwrap(), b"another vault's mirror");
+    }
+
+    fn put_file_bytes(vfs: &mut Vfs, path: &str, data: &[u8]) {
+        let root = vfs.lookup_path("/").unwrap();
+        let id = vfs.create(root, path.trim_start_matches('/')).unwrap();
+        vfs.write(id, 0, data).unwrap();
     }
 }

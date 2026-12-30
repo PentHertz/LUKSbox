@@ -453,7 +453,7 @@ impl LuksboxFs {
                             }
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                 if let Ok(mut v) = timer_vfs.lock()
-                                    && let Err(e) = v.flush()
+                                    && let Err(e) = crate::flush_and_commit(&mut v)
                                 {
                                     // Same rationale as the FUSE3
                                     // adapter: no syscall to report
@@ -857,10 +857,12 @@ impl FileSystemInterface for LuksboxFs {
             }
             WriteMode::WriteToEOF => vfs.stat(ctx.file_id).map_err(|e| vfs_err_to_nt(&e))?.size,
         };
-        vfs.write(ctx.file_id, offset, buffer)
+        // R16-19: report what the vault took, not what was offered.
+        let n = vfs
+            .write(ctx.file_id, offset, buffer)
             .map_err(|e| vfs_err_to_nt(&e))?;
         let info = make_file_info(&mut vfs, ctx.file_id)?;
-        Ok((buffer.len(), info))
+        Ok((n, info))
     }
 
     /// Overwrite (truncate + reset) an existing file. WinFsp dispatches

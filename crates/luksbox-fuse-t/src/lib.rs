@@ -353,8 +353,8 @@ pub struct StatVfs {
 }
 
 /// Mount options. We expose only the options luksbox actually needs.
-/// Adding more is straightforward, append to the args vector in the
-/// macOS impl of `mount()`.
+/// Adding more is straightforward, append to
+/// [`MountOptions::to_option_list`].
 #[derive(Debug, Clone)]
 pub struct MountOptions {
     /// `-o fsname=<name>`. Shows up in `mount` / `df` output.
@@ -382,6 +382,21 @@ pub struct MountOptions {
     /// number of uncommitted write buffers, so the buffer size sets how
     /// often a large copy hits `fsync`. `None` leaves FUSE-T's default.
     pub rwsize: Option<u32>,
+    /// `-o noappledouble`. Prevents the creation of `._*` AppleDouble
+    /// sidecar files, which macOS otherwise writes next to every file
+    /// it wants to attach extended attributes to (we don't store
+    /// xattrs). Takes effect with FUSE-T 1.2.9 and later; older
+    /// versions accept the option and ignore it.
+    ///
+    /// Off by default: macOS then has nowhere to put a file's extended
+    /// attributes, setting one fails with `EPERM`, and `cp` of a file
+    /// that has any (every download has `com.apple.quarantine`) gives up
+    /// and leaves an empty file.
+    pub noappledouble: bool,
+    /// `-o noapplexattr`. Asks for `com.apple.*` extended attributes to
+    /// be refused. FUSE-T accepts the option, but as of 1.2.9 its
+    /// library does not pass it on to the server.
+    pub noapplexattr: bool,
 }
 
 impl Default for MountOptions {
@@ -397,7 +412,39 @@ impl Default for MountOptions {
             // 1 MiB. At FUSE-T's 32 KiB default a 190 MB copy drew 43
             // COMMIT-driven fsyncs; at 1 MiB it draws 2.
             rwsize: Some(1024 * 1024),
+            noappledouble: false,
+            noapplexattr: false,
         }
+    }
+}
+
+impl MountOptions {
+    /// The comma-joined value of the `-o` argument. String fields must
+    /// have been through `validate_option` first.
+    fn to_option_list(&self) -> String {
+        let mut parts = vec![
+            format!("fsname={}", self.fsname),
+            format!("subtype={}", self.subtype),
+        ];
+        for (enabled, name) in [
+            (self.default_permissions, "default_permissions"),
+            (self.nosuid, "nosuid"),
+            (self.nodev, "nodev"),
+            (self.noatime, "noatime"),
+            (self.noappledouble, "noappledouble"),
+            (self.noapplexattr, "noapplexattr"),
+        ] {
+            if enabled {
+                parts.push(name.to_string());
+            }
+        }
+        if let Some(volname) = &self.volname {
+            parts.push(format!("volname={volname}"));
+        }
+        if let Some(rwsize) = self.rwsize {
+            parts.push(format!("rwsize={rwsize}"));
+        }
+        parts.join(",")
     }
 }
 
@@ -467,4 +514,40 @@ pub fn unmount(mountpoint: &Path) -> Result<(), MountError> {
 #[cfg(not(target_os = "macos"))]
 pub fn unmount(_mountpoint: &Path) -> Result<(), MountError> {
     Err(MountError::Unsupported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_sidecar_files_are_refused_only_on_request() {
+        let list = MountOptions::default().to_option_list();
+        assert!(!list.contains("noapple"), "{list}");
+
+        let list = MountOptions {
+            noappledouble: true,
+            noapplexattr: true,
+            ..MountOptions::default()
+        }
+        .to_option_list();
+        let opts: Vec<&str> = list.split(',').collect();
+        assert!(opts.contains(&"noappledouble"), "{list}");
+        assert!(opts.contains(&"noapplexattr"), "{list}");
+    }
+
+    #[test]
+    fn option_list_reflects_the_fields() {
+        let options = MountOptions {
+            noatime: true,
+            nodev: false,
+            volname: Some("LUKSbox".into()),
+            ..MountOptions::default()
+        };
+        assert_eq!(
+            options.to_option_list(),
+            "fsname=luksbox,subtype=luksbox,default_permissions,nosuid,noatime,\
+             volname=LUKSbox,rwsize=1048576"
+        );
+    }
 }

@@ -730,31 +730,8 @@ pub(crate) fn run_mount<F: Filesystem + 'static>(
     owned.push(CString::new("-f").unwrap());
     owned.push(CString::new("-s").unwrap());
 
-    let mut o_parts: Vec<String> = Vec::new();
-    o_parts.push(format!("fsname={}", options.fsname));
-    o_parts.push(format!("subtype={}", options.subtype));
-    if options.default_permissions {
-        o_parts.push("default_permissions".into());
-    }
-    if options.nosuid {
-        o_parts.push("nosuid".into());
-    }
-    if options.nodev {
-        o_parts.push("nodev".into());
-    }
-    if options.noatime {
-        o_parts.push("noatime".into());
-    }
-    if let Some(volname) = &options.volname {
-        o_parts.push(format!("volname={volname}"));
-    }
-    if let Some(rwsize) = options.rwsize {
-        o_parts.push(format!("rwsize={rwsize}"));
-    }
-    if !o_parts.is_empty() {
-        owned.push(CString::new("-o").unwrap());
-        owned.push(CString::new(o_parts.join(",")).unwrap());
-    }
+    owned.push(CString::new("-o").unwrap());
+    owned.push(CString::new(options.to_option_list()).unwrap());
 
     let mp_c = CString::new(mountpoint.as_os_str().as_encoded_bytes()).map_err(|e| {
         MountError::InvalidMountpoint {

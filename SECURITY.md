@@ -302,7 +302,15 @@ ChaCha20-Poly1305 is constant-time on every platform; AES-256-GCM and
 AES-256-GCM-SIV are constant-time on CPUs with hardware AES (AES-NI on
 x86_64, ARMv8 crypto extension on aarch64). On older / minimal CPUs a
 one-time stderr warning recommends `--cipher chacha`. See round 6
-section I in the audit report.
+section I in the audit report. The `aes` and `polyval` crates detect
+AES-NI / PCLMULQDQ on x86_64 by themselves, but use the ARMv8 AES / PMULL
+instructions only when built with the `aes_armv8` / `polyval_armv8`
+cfgs; `.cargo/config.toml` sets them for macOS and Linux on aarch64
+since 0.7.0-rc.1. Earlier aarch64 builds (Apple Silicon included) ran
+the RustCrypto constant-time software implementation: slower (148 vs
+393 MB/s for `put` on an M5 Max), not less safe. A `RUSTFLAGS`
+variable replaces the per-target flags, so a build that sets one must
+add the two cfgs.
 
 **Why AES-256-GCM-SIV is the default for new vaults**: random 96-bit
 nonces under vanilla AES-GCM have a NIST-recommended bound of 2^32
@@ -377,6 +385,13 @@ vulnerability.
 | `registry 1.3` | `winfsp_wrs_sys` (transitive) -> `luksbox-mount` on Windows | RUSTSEC-2025-0026 (unmaintained) | **Windows runtime only.** Required for the `mount` subcommand on Windows via WinFsp. Non-Windows builds (Linux + macOS) do not link this chain. The `registry` crate is archived; the recommended replacement is `windows-registry`. `winfsp_wrs 0.4.1` (Jan 2026) is the latest published version and has not migrated yet (https://github.com/Scille/winfsp_wrs). When it does we drop this ignore. |
 | `paste 1.0.15` | `tss-esapi 8.0.0-alpha.2` (transitive) -> `luksbox-tpm` | RUSTSEC-2024-0436 (unmaintained) | **Compile-time only, no code shipped.** `paste` is a token-paste proc macro used by `tss-esapi`, the TPM 2.0 wrapper for the Linux and Windows TPM keyslots. It runs at build time and emits nothing into the binary, so an unmaintained-crate advisory has no runtime attack surface. No CVE is filed. The dependency is a transitive consequence of pinning `tss-esapi` to the 8.0 alpha line (the only release with Windows TBS support). We drop this ignore when `tss-esapi` cuts a stable 8.0 without `paste`. Non-TPM builds do not link this chain. |
 
+Resolved for real (2026-11-08): **RUSTSEC-2026-0387** (`crypto-bigint`
+0.5.5) and **RUSTSEC-2026-0385** (`ctutils` 0.4.2), timing variability
+in constant-time code. `p256` went to 0.14 (crypto-bigint 0.7), `ctutils`
+to 0.4.8, and `tss-esapi` is built without its default `abstraction`
+feature (RustCrypto key conversions the TPM keyslot never calls), which
+removed its `elliptic-curve` 0.13 chain. No ignore was added.
+
 A near miss worth recording: **quick-xml 0.39** (RUSTSEC-2026-0194 /
 RUSTSEC-2026-0195, DoS pair fixed in >= 0.41.0) is pulled in solely by
 the `wayland-scanner` proc macro, whose latest release pins
@@ -450,7 +465,39 @@ get in touch.
   --no-verify`. Test `v2_revoked_credential_does_not_unlock_via_mirror`
   pins this gating; the `v2_mirror_recovery` libFuzzer target
   fuzzes the property under arbitrary corruption + mirror
-  substitution patterns.
+  substitution patterns. Round 16 (R16-01) closed the other half:
+  a header recovered from the mirror is re-established byte for byte
+  (same generation), never persisted as a new state, so a planted
+  pre-revocation mirror stays detectable by the anchor on every open.
+- **Sync bundles: open items from audit round 16**
+  (`docs/SECURITY_AUDIT_ROUND_16.md`; the format is experimental):
+  - *No salvage mode* (R16-22). Every part of a bundle is stored once
+    and shared by the versions that did not change it; a part the
+    sync service loses or damages makes every later version
+    incomplete and the vault does not open through them. `luksbox
+    sync export --snapshot <id>` rescues the newest complete earlier
+    version; a `--salvage` open (missing parts read as zeros, the
+    affected files reported, everything else readable) is the next
+    step. Keep regular exports.
+  - *Manifest cap without automatic collection* (R16-23). A bundle
+    with more than 100 000 commits refuses to open and `gc` needs an
+    open session; years of use without `sync gc`. Needs the
+    verified-manifest cache and a periodic collection pass.
+  - *Leases cannot be turned off* (R16-24): the provider learns when
+    the vault is open. The planned `--no-lease` is not built.
+  - *Unpublished changes whose base commit is gone cannot be rebuilt*
+    (R16-25): the planned local copy of the base's table blocks and
+    metadata pages (`pins/`) is not built; leases pin the base for 90
+    days and the retention keeps 30, so this needs a long absence.
+  - ~~*`luksbox umount` returns before the daemon's final upload*~~
+    (R16-08, remaining half): fixed in the macOS review of 2026-11-08.
+    `umount` now waits until the mount process has saved and published
+    (it holds a lock until it exits, FUSE and FUSE-T alike); a failure is
+    still reported at the next open and in `sync status`.
+  - *A revoked keyslot on a bundle does not change the master key*
+    (R16-17): epoch keys (phase 3 of `docs/CLOUD_SYNC_DESIGN.md`) are
+    the real fix; `revoke` says so and gives the export / rotate /
+    convert procedure.
 - **Metadata-budget capacity notification is in-process only.**
   The 75% / 90% warnings are emitted on the `Vfs` instance's
   stderr (CLI) or via a one-shot toast on the AppState (GUI).
@@ -650,6 +697,18 @@ get in touch.
   it stays unlocked.
 
 ### Cryptographic gaps
+
+- **Chunk AEAD is not bound to a fork of the vault (R16-21).** The
+  chunk AAD is `file_id || chunk_idx || generation` and the file key
+  is derived from the file id, so two copies of one `.lbx` edited
+  independently (a sync service's "conflicted copy") can produce a
+  chunk with the same AAD under the same key and different plaintext;
+  an adversary holding both copies can transplant such a slot between
+  them and the AEAD passes. Only the user's own bytes can move between
+  the user's own forks, and sync bundles are not affected (every page
+  is sealed under its own key and bound to its position; merges
+  re-encrypt). A per-instance fork id in the chunk AAD, refreshed on
+  merge and rescue, goes into the next format bump.
 
 - **No plausible-deniability hidden volumes.** A user under coercion has no
   way to reveal a "duress" passphrase that opens a different (decoy) vault.
@@ -1120,7 +1179,7 @@ If you're using LUKSbox to protect material information, please:
     |---|---|---|
     | **Interactive prompt** (default) | only the typing user (and the kernel input subsystem) | Direct CLI use. Most secure. |
     | **Stdin pipe** (`echo pp \| luksbox open ...` or `cat pp.txt \| luksbox ...`) | the writing process and the kernel pipe buffer; **NOT** in `/proc/<pid>/cmdline` or `/proc/<pid>/environ` | Scripts and CI. The writing process controls visibility. |
-    | **`LUKSBOX_PASSPHRASE` env var** | every process running as the same UID via `/proc/<pid>/environ`, plus the parent shell that exported it | Legacy / convenience. Use ONLY when stdin pipe isn't possible. |
+    | **`LUKSBOX_PASSPHRASE` env var** | the parent shell that exported it (and anything it starts), plus, until `luksbox` scrubs it at start-up, every process running as the same UID via `/proc/<pid>/environ` | Legacy / convenience. Use ONLY when stdin pipe isn't possible. Since 0.7.0-rc.1 the CLI moves the secret out of its environment as its first step and overwrites its bytes in the initial environment block, so a long-lived `luksbox mount` and its children no longer expose it. |
 
     LUKSbox **never** accepts a passphrase as an argv flag value
     (would expose it via `ps aux` to every user on the machine).
@@ -1146,21 +1205,24 @@ If you're using LUKSbox to protect material information, please:
     security property, so you can tell which are safe to set in a script
     and which relax a guarantee. The one variable that could weaken the
     key-derivation cost (`LUKSBOX_TEST_FAST_KDF`) is compiled out of
-    release builds and has no effect in a shipped binary.
+    release builds and has no effect in a shipped binary, as is the
+    software FIDO2 authenticator of the end-to-end tests
+    (`LUKSBOX_TEST_FIDO2_MOCK`).
 
     | Variable | What it does | In a release build | Security effect |
     |---|---|---|---|
     | `LUKSBOX_TEST_FAST_KDF` | Downgrades Argon2id to trivially weak parameters so the test suite runs fast | **No effect**, gated behind `debug_assertions` and returns `false` in release | None in release. In a debug build it makes new keyslots brute-forceable, so never rely on a vault created by a debug build. |
+    | `LUKSBOX_TEST_FIDO2_MOCK=<64 hex>` | Replaces every FIDO2 device with a software authenticator seeded from the value, so the tests create and open FIDO2 vaults and sync bundles through the real commands without a key to touch | **No effect**, gated behind `debug_assertions` (`test_fido2_mock_seed` returns `None` in release) | None in release. In a debug build anyone who knows the seed holds the "key", and the binary says `TEST MODE` on stderr whenever it is in effect. |
     | `LUKSBOX_ACCEPT_EMPTY=1` | Skips the empty-passphrase confirmation so automation can create a slot with no passphrase | Honored | Relaxes a confirmation. An empty-passphrase slot is effectively unprotected (its wrap is trivially derivable). Use only for throwaway vaults or when a second factor also gates the slot. |
     | `LUKSBOX_NO_LOCK=1` | Disables the advisory `flock` open-lock on the vault file | Honored, and documented as dangerous | Reduces a guarantee. A second process can open the same vault concurrently, which the lock normally prevents. Never share a mounted vault. |
     | `LUKSBOX_FORMAT_V2=1` | Forces the legacy v2 on-disk format and suppresses the auto-upgrade to v3 | Honored | Reduces a guarantee. v2 has no header or metadata crash-recovery mirrors. |
     | `LUKSBOX_ACCEPT_WEAK=1` | Auto-confirms the "use this weak passphrase anyway?" prompt | Honored | Skips a nag only. The zxcvbn warning still prints and Argon2id still runs at full strength, so it does not weaken the cryptography, only the guardrail. |
     | `LUKSBOX_TOLERATE_BAD_CHUNK_LISTS=1` | Recovery mode: a file whose chunk-list is corrupt is installed with zero chunks so the rest of the vault still opens | Honored | Recovery only. It silently turns an unreadable file into an empty one. Use it on a copy, mount read-only, and never write. |
-    | `LUKSBOX_PASSPHRASE`, `LUKSBOX_NEW_PASSPHRASE`, `LUKSBOX_FIDO2_PIN` | Supply a secret non-interactively | Honored | Leaks the secret into the process environment, readable via `/proc/<pid>/environ` by the same UID. Prefer the stdin pipe (item 10). Since Round 15 `LUKSBOX_PASSPHRASE` is the *unlock* secret only: `enroll`, `update`, `migrate-to-v3` and the seed-file prompts take their NEW secret from `LUKSBOX_NEW_PASSPHRASE` or the interactive prompt, never from the unlock variable (R15-H1). |
-    | `LUKSBOX_TPM_PIN`, `LUKSBOX_SEED_PASSPHRASE`, `LUKSBOX_SLOT_PASSPHRASE` | Supply, at unlock, the TPM PIN of a PIN-protected TPM slot, a `.kyber` seed-file passphrase that differs from the slot passphrase, and the optional extra passphrase of a hybrid FIDO2 slot | Honored | Same environment exposure as above. The TPM PIN is deliberately never taken from `LUKSBOX_PASSPHRASE` or the stdin pipe: a wrong PIN counts toward the TPM's dictionary-attack lockout, and the PIN is only presented to PIN-protected slots. |
+    | `LUKSBOX_PASSPHRASE`, `LUKSBOX_NEW_PASSPHRASE`, `LUKSBOX_FIDO2_PIN` | Supply a secret non-interactively | Honored | Leaks the secret into the environment of the shell that sets it, readable via `/proc/<pid>/environ` by the same UID. `luksbox` takes it out of its own environment at start-up and overwrites the value in place (0.7.0-rc.1), so its children (a background mount, FUSE-T's NFS server, helpers) never get it; the GUI also strips these variables from its mount helper. Prefer the stdin pipe (item 10). Since Round 15 `LUKSBOX_PASSPHRASE` is the *unlock* secret only: `enroll`, `update`, `migrate-to-v3` and the seed-file prompts take their NEW secret from `LUKSBOX_NEW_PASSPHRASE` or the interactive prompt, never from the unlock variable (R15-H1). |
+    | `LUKSBOX_TPM_PIN`, `LUKSBOX_SEED_PASSPHRASE`, `LUKSBOX_SLOT_PASSPHRASE` | Supply, at unlock, the TPM PIN of a PIN-protected TPM slot, a `.kyber` seed-file passphrase that differs from the slot passphrase (also the passphrase a NEW seed file is written under when a hybrid FIDO2 / TPM / Secure Enclave kind is created or enrolled, so a script reads back what it wrote), and the optional extra passphrase of a hybrid FIDO2 slot | Honored | Same environment exposure as above. The TPM PIN is deliberately never taken from `LUKSBOX_PASSPHRASE` or the stdin pipe: a wrong PIN counts toward the TPM's dictionary-attack lockout, and the PIN is only presented to PIN-protected slots. |
     | `LUKSBOX_NO_FOLLOW_SYMLINKS=1` | Refuses to open a vault reached through a symlink | Honored | Hardening opt-in (protective). |
     | `LUKSBOX_TPM_PIN_SRK=1` | Same as the global `--tpm-pin-srk` flag: new TPM keyslots record the TPM storage root key and refuse a substituted one at unlock (R15-F5) | Honored | Hardening opt-in (protective). Pinned slots need LUKSbox 0.6.0+ to unlock. |
-    | `LUKSBOX_SANDBOX_HELPER=1` | Enables the Linux GUI sandbox helper | Honored | Hardening opt-in (protective). |
+    | `LUKSBOX_SANDBOX_HELPER=1` | Runs the GUI's macOS FUSE-T mount helper under `sandbox-exec` with `fuse-t-helper.sb` (refuses to mount when the profile is missing) | Honored | Hardening opt-in (protective). The profile was rewritten in 0.7.0-rc.1: the earlier one did not parse on macOS 26. See `docs/MACOS_FUSE_T.md`. |
     | `LUKSBOX_FAKE_NO_AES`, `LUKSBOX_SUPPRESS_AES_WARNING` | Force, or hide, the software-AES advisory | Honored | Cosmetic. Neither changes the cipher; the advisory just recommends `--cipher chacha` on CPUs without AES acceleration. |
     | `LUKSBOX_DEBUG_OPEN`, `LUKSBOX_WINFSP_DEBUG` | Verbose open / WinFsp diagnostics to stderr | Honored | Diagnostic. May print structural (not secret) detail, so avoid it in shared logs. |
     | `LUKSBOX_GUI_ZOOM`, `LUKSBOX_GUI_SWRAST_RETRY` | GUI render scale and software-rasterizer relaunch | Honored | No security effect. |
@@ -1192,6 +1254,7 @@ for the full per-round log.
 | 11 | Deniable v2 cryptographic sweep | 3 fixes (per-vault salt in inner-header AAD, `Zeroizing` for envelope plaintext, propagated `Zeroizing<[u8;32]>` through `deniable_pq_decap`); 5 new workflow tests + 3 new fuzz targets |
 | 12 | FUSE-T subprocess + deniable v2 timing + filesystem TOCTOU + memory safety | 1 CRITICAL + 5 HIGH + 7 MEDIUM + 6 LOW; **all 19 findings shipped fixes in the same revision** (R12-14 formally superseded by R12-11). Full report + Fix-status table at [docs/SECURITY_AUDIT_ROUND_12.md](docs/SECURITY_AUDIT_ROUND_12.md). Headline fix: R12-01's deniable envelope discovery loop is now constant-time via `subtle::Choice`-driven byte selection + single-shot `SlotPayload::decode` on the chosen slot. New regression coverage: `dudect_deniable_envelope` bench + `deniable_envelope_multi_slot` libFuzzer + AFL++ target + `round12_findings.rs` deterministic regression suite (7 tests, 0 `#[ignore]`d). |
 | 15 | Full-workspace white-box sweep (every crate, GUI, CI/release pipeline, installer) | 0 CRITICAL + 5 HIGH + 14 MEDIUM + 29 LOW; **43 fixed in the same revision, 6 accepted/documented**. Full report at [docs/SECURITY_AUDIT_ROUND_15.md](docs/SECURITY_AUDIT_ROUND_15.md). Headline fixes: an aborted MVK rotation no longer bricks the vault (R15-C1), `rename` + `rmdir` no longer wedges every later flush (R15-E1), the GUI no longer deletes other vaults' files on a failed create (R15-I1), the anchor now sees metadata-only rollbacks (R15-D1), the Apple signing key is no longer exposed to third-party build scripts (R15-J1). |
+| 16 | Sync bundles (`luksbox-sync`, `luksbox-merge`, the `Storage` refactor) + full-workspace sweep, with "what does a faulty sync service cost the user" as a question | 0 CRITICAL + 3 HIGH + 8 MEDIUM + 22 LOW + 10 INFO; **2 HIGH, 5 MEDIUM, 10 LOW and 2 INFO fixed in the same revision, 2 mitigated, the rest accepted / documented**. Full report at [docs/SECURITY_AUDIT_ROUND_16.md](docs/SECURITY_AUDIT_ROUND_16.md). Headline fixes: a header recovered from its mirror no longer re-persists as a new generation (R16-01, a rollback-detection bypass for revoked keyslots), `shrink` after a failed write no longer locks the vault out (R16-02), an incomplete commit no longer freezes every device read-only for good (R16-03), read-only sessions show and export the device's unpublished changes (R16-04), failed background uploads are reported at the next open (R16-08), `luksbox merge` refuses a base that is not an ancestor (R16-11), `luksbox sync export --snapshot` rescues an earlier version when the newest arrived damaged (R16-22). New coverage: 19 regression tests, 6 fuzz targets + 7 AFL++ mirrors, `scripts/fuzz_sync.sh`. |
 | 13 | Local filesystem boundary races + header durability + sidecar DoS + secret-copy hygiene | 0 CRITICAL + 2 HIGH + 5 MEDIUM + 2 LOW + 1 INFO; **all 9 findings shipped fixes in the same revision**. Full report + Fix-status table at [docs/SECURITY_AUDIT_ROUND_13.md](docs/SECURITY_AUDIT_ROUND_13.md). Headline fixes: R13-01 closes the intermediate-directory symlink swap in `secure_create_or_truncate` via `openat(parent_dir_fd, basename, O_NOFOLLOW)`; R13-02 routes `luksbox header restore` through the container's verified handle (`Container::restore_header_bytes`); R13-04 promotes `persist_header` from `flush()` to `sync_all()` + `atomic_secure_write` on detached headers. New regression coverage: 4 test files (14 tests total, 0 `#[ignore]`d). |
 
 **Ad-hoc improvements** since the audit log was last updated:

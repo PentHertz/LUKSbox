@@ -146,7 +146,10 @@ metadata, deniable refusal) is in `luksbox-vfs`'s unit tests.
 `luksbox mount -f` in one process and `luksbox umount <mountpoint>`
 in another, the way a user does with two terminals (GitHub #37), then
 checks that the mount process exits cleanly and that a file written
-through the mount is in the vault. Linux (FUSE), macOS (macFUSE or
+through the mount is in the vault. On Linux and macOS it does the same
+with a sync bundle made by `luksbox create <folder>.lbxs`, and a second
+device (its own sync state) reads what the mount published at unmount.
+Linux (FUSE), macOS (macFUSE or
 FUSE-T) and Windows (WinFsp); skipped when the host can't mount (see
 `LUKSBOX_REQUIRE_MOUNT_TESTS` below). On Windows it also runs `luksbox
 mount` without `-f` (the background mount: a hidden `luksbox` process
@@ -327,6 +330,15 @@ malicious launcher cannot downgrade Argon2id to brute-forceable
 parameters. The bypass exists only to keep the test suite under a
 few minutes.
 
+`LUKSBOX_TEST_FIDO2_MOCK=<64 hex digits>` (debug builds only, compiled
+out the same way) replaces every FIDO2 device with a software
+authenticator seeded from the value (`MockAuthenticator::seeded`): the
+same seed is the same key in every process, another seed is another
+key. `PIN`s are not checked. The FIDO2 sync bundle tests
+(`tests/sync_bundle.rs`, `tests/tpm_bundle.rs`) and the FIDO2 steps of
+`scripts/tui_scenarios.sh` use it; the binary prints `TEST MODE` on
+stderr whenever it is in effect.
+
 You don't need to set these manually, the test fixture
 `tests/functional.rs::test_env()` does it. But if you want to
 reproduce a failure by running the binary by hand (must be a debug
@@ -348,6 +360,305 @@ LUKSBOX_TEST_FAST_KDF=1 LUKSBOX_PASSPHRASE=pw \
   concurrent writers; out of scope.
 
 ---
+
+## GUI scenarios without a display
+
+(Checks still to run after the 2026-11 pass: `docs/OPEN_ITEMS.md`.)
+
+`crates/luksbox-gui/src/app/gui_scenarios.rs` drives the real GUI
+(`LuksboxApp`) through its widgets with
+[egui_kittest](https://docs.rs/egui_kittest) (AccessKit), headless: no
+X11, Wayland or GPU needed. Each step clicks or types into a widget
+found by its label or placeholder, waits for the job the app started,
+and checks the vault contents and extracted files. File dialogs are
+replaced by the typed-path prompt (`LUKSBOX_GUI_TYPED_PATHS=1`), and
+HOME and the XDG folders point at a temporary folder.
+
+```bash
+cargo test -p luksbox-gui --bin luksbox-gui gui_scenarios_end_to_end \
+  --config 'profile.dev.package.argon2.opt-level=3' \
+  --config 'profile.dev.package.blake2.opt-level=3' -- --nocapture
+```
+
+The default `cargo test -p luksbox-gui` runs it with the other tests
+(tests that change process-wide state, HOME / XDG variables or the open
+sync bundle session, hold `crate::test_env_lock()`); the command above
+runs it alone, with its output and timings.
+
+The two `--config` lines optimise only Argon2id, which takes about
+30 s per unlock at the real preset in an unoptimised build (the whole
+run then takes about 3 min). `LUKSBOX_GUI_SCENARIO_MIB=64` makes the
+imported tree larger for timings (use `--release` for meaningful ones).
+Covered: a vault file (create, new folder, add file, add folder,
+browse, rename, download a file and a folder, resizing its file list
+region from 64 to 32 MiB in the Vault size dialog with every file read
+back (the bundle, the detached-header vault and the deniable vault are
+resized too, each reopened and checked; the deniable one only after its
+acknowledgment), delete with confirmation, vault size, add a keyslot, lock with "give back free space", unlock
+with the new keyslot from Recent, mount, write through the mount,
+unmount, make a sync bundle), a sync bundle created from the form (add
+folder, versions, lock and publish, reopen), a vault with a detached
+header, an anchor, hidden sizes and a 4 MiB file list region, and a
+deniable vault (create, add a file, a rotation with a wrong passphrase
+refused with the vault left open, a rotation, reopen by typed path).
+`a_toast_does_not_block_clicks_under_it` and
+`many_toasts_stay_below_the_header` guard the toast fix, and the
+ignored `bundle_lock_and_reopen_cycles` locks and reopens a sync bundle
+`LUKSBOX_GUI_CYCLES` times (default 15), counting clicks on Lock or
+Unlock that start nothing (the toast bug lost one within four cycles;
+0 in 30 after the fix).
+A FUSE mount step is skipped without `/dev/fuse`.
+
+### The real GUI binary on a virtual X display
+
+Without a desktop, Xvfb and xdotool (downloadable without root:
+`apt-get download xvfb xdotool libxdo3`, then `dpkg-deb -x` each into a
+folder) run the real `luksbox-gui` with its OpenGL renderer:
+
+```bash
+Xvfb :97 -screen 0 1280x800x24 -nolisten tcp &
+DISPLAY=:97 LIBGL_ALWAYS_SOFTWARE=1 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
+  HOME=$PWD/h XDG_DATA_HOME=$PWD/h/data target/release/luksbox-gui &
+xdotool search --name '^LUKSbox$'        # window id, then: xdotool windowfocus --sync <id>
+xdotool mousemove 349 212 click 1        # "+ Create a new vault" at 1180x760
+xwd -root -display :97 > shot.xwd        # screenshot (24-bit ZPixmap, BGR)
+```
+
+There is no window manager: give the window keyboard focus with
+`windowfocus` before typing. For HiDPI, start Xvfb at 2560x1600 and the
+GUI with `WINIT_X11_SCALE_FACTOR=2` (coordinates double). The invalid D-Bus address makes the file
+dialogs fall back to zenity on the virtual display (with the session
+bus they go to the desktop portal of the real session).
+
+### Metadata region resize
+
+`crates/luksbox-vfs/tests/metadata_resize.rs` (10 tests): grow then
+shrink with every file read back and the `.meta-bak` mirror at the new
+size; a full file list that takes new files again after growing; a
+too-small region refused with the vault byte-for-byte unchanged; a
+stale `<vault>.rotating` refusing the resize; an anchored vault that
+still verifies after it; invalid sizes refused; a crash before the
+rename (a child process aborts after writing the new copy; the original
+is unchanged byte for byte); a detached-header vault resized both ways
+with its sidecar and mirror following; every crash state of a
+detached-header resize rebuilt from real files (renamed but header not
+installed: finished; copy still there, old length, or a cut intent:
+undone; a `.rotating` brought back after a finished rename: the length
+decides; a leftover intent over a header that moved on since (a slot
+enrolled after the resize): kept; an incomplete intent with no copy and
+a length matching neither layout: refused, no mirror used); a
+deniable vault (pre-v3 and v3) refused without the acknowledgment, then
+resized both ways, with no zero block and no extra file left.
+
+`crates/luksbox-sync/tests/bundle_resize.rs` (10 tests): a bundle
+resized, published and reopened, both ways; a resize saved but not
+published, restored at the next open and published then; another
+device's commit on the old layout merged with a resize, whichever
+device merges; offline changes on the old layout replayed onto a
+resized commit; an offline resize replayed onto a newer commit; an
+offline shrink the merged file list does not fit (the larger region is
+kept, with a note, no file lost); a withheld resize commit still
+detected as a rollback; two different resizes at the same time kept as
+a header fork, the device with the newer header opening on its own head
+even when the other head comes first; more files than the old region
+holds, added after growing it, merged into a head on the smaller layout
+(offline, and as a fork from either device); a session's finish after a
+header fork merging a third device into the newest header's head. `image.rs` unit test
+`discard_unsaved_goes_back_to_the_saved_state`.
+
+### Regression tests from the macOS review (2026-11-08)
+
+Each pins a fix listed in `CHANGELOG.md` (v0.7.0-rc.1) and fails on the
+code before it:
+
+- `crates/luksbox-sync/tests/provider_tampering.rs` (11): a replayed
+  garbage-collected commit never merged nor opened as the head (also
+  with the real head withheld); a fork never merged without its complete
+  base or its base header (a revoke stands); a deleted middle manifest
+  and a withheld object of what the device saw are refused, not shown
+  as an older state; a damaged table block skips its head; a leftover
+  temporary link swept at the next writable open; a publish whose folder
+  sync failed never reuses its sequence number; deleting a bundle never
+  wipes another bundle's local state. `fs_store.rs` unit tests: objects
+  installed without a second link, `reserve_and_rename` (the exFAT
+  install) never replacing an object, a moved shard or area folder never
+  written through; `graph.rs`: collected history, lineage, a 30 000
+  commit chain built in one pass; `lease.rs`: labels sanitized.
+- `crates/luksbox-vfs/tests/vault_io_regressions.rs` (9): deletes,
+  truncates and overwrites of large files in a small region never make
+  saves fail, the free tail dropped from the list, a region shrink
+  counting the free list, a truncate into a full region refused; a
+  failed write or truncate keeping the chunks it rewrote readable, a
+  save in the middle of a write, hidden sizes after a failed write.
+  `crates/luksbox-vfs/tests/symlinked_vault.rs` (2): a rotation and a
+  resize through a symbolic link replace the real file and keep the
+  link.
+- `crates/luksbox-format/tests/resize_recovery.rs` (11): an interrupted
+  detached-header resize changes nothing on a wrong passphrase, never
+  installs an intent without a valid header or with another vault's
+  salt, waits for a verified open to undo; no old-layout mirror after a
+  resize; a deniable rewrite's keyed copy, and a crashed one removed; a
+  grown bundle region holding no data-area bytes.
+- `crates/luksbox-cli/tests/merge_safety.rs` (7): `merge` never brings
+  back a revoked keyslot (both orders), refuses copies under different
+  master keys, needs `--keep-theirs-keyslots` for concurrent keyslot
+  changes, checks anchors (automatic and `--anchor`) without writing
+  them, refuses a rolled-back `sync convert`, `sync gc --grace-days 0`
+  without `--yes`; the conflict-copy hint in merge order, sanitized.
+  `secret_env.rs` unit test: secrets gone from the environment and from
+  the initial environment block (`/proc/self/environ`,
+  `KERN_PROCARGS2`), still readable by the command.
+- `luksbox-mount` `busy.rs`: `umount` waits on the private lock, not on
+  a lock someone else holds on the mountpoint folder.
+- GUI (`luksbox-gui`): the Secure Enclave choice greyed out exactly when
+  the backend is missing; the bundle revoke warning; stale export part
+  files removed, never a live one or a link; the sandboxed FUSE-T helper
+  command's parameters, and (with `LUKSBOX_TEST_HELPER`, macOS) a real
+  mount through `sandbox-exec`; exports, creates and env notes in
+  `ops.rs` / `sync_gui.rs` unit tests.
+
+```bash
+cargo test --release -p luksbox-sync --test provider_tampering
+cargo test --release -p luksbox-vfs --test vault_io_regressions --test symlinked_vault
+cargo test --release -p luksbox-format --test resize_recovery
+cargo test --release -p luksbox-cli --test merge_safety
+```
+
+## Scenario scripts on a built binary (CLI, TUI, throughput)
+
+Three scripts drive a built `luksbox` the way a user does, with the
+real Argon2id preset of a release build. They complement the Rust
+suites above: they cover every vault kind side by side, the
+interactive paths, and transfer speed. Run them before a release and
+after changes to the CLI, the wizard, the vault I/O path or the mount.
+
+```bash
+cargo build --release -p luksbox-cli
+scripts/cli_scenarios.sh   target/release/luksbox        # 327 steps, ~3 min
+scripts/tui_scenarios.sh   target/release/luksbox        # 64 steps: wizard + deniable, ~2 min
+scripts/bench_transfer.sh  target/release/luksbox 512    # MB/s per vault kind
+```
+
+- **`cli_scenarios.sh`**: every vault kind (three cipher suites,
+  padding and hidden sizes, detached header, anchor, size limit,
+  post-quantum hybrid), every data command on each with content
+  checks, folder `put` / `get` round trips, keyslot enroll / update /
+  revoke, header backup / restore / upgrade, file list region resize
+  (grow and shrink with content and mirror checks, an anchored vault, a
+  detached header with its sidecar following, a sync bundle seen and
+  written by a second device, and the refusals: too small for the file
+  list, invalid size, a leftover `.rotating`, `deniable-resize` without
+  its acknowledgment), anchor
+  rollback detection, sync bundles created directly (`create
+  <folder>.lbxs`, plain and post-quantum: every data command on each,
+  a second device reading, the refused options and no staging folder
+  left), every vault kind converted (plain, padded, detached header,
+  anchor, size limit, post-quantum; a rolled-back vault, a bundle and an
+  existing folder refused) and used from a second device, a wrong
+  passphrase, on two devices with
+  status / verify / snapshots / export / gc, `merge` (and a refused
+  non-ancestor base), `panic`, and the failures that must be refused.
+  Exit status is the number of failed steps; failures print the
+  command and its output.
+- **`tui_scenarios.sh`**: `luksbox wizard` and the terminal-only
+  deniable commands in a pseudo-terminal (`scripts/tui_drive.py`):
+  create, open and every file action, an error inside the keyslot menu,
+  a stopped rotation and a mistyped mountpoint that must keep the vault
+  open, a sync bundle's refusals and its publish on close, Ctrl-C on an
+  open bundle (the change must survive and publish at the next open),
+  sync bundles made in the wizard (Create > Sync bundle, plain and
+  post-quantum, with none of the prompts a bundle has no use for; an
+  existing folder, a missing parent folder and a create that fails
+  after staging (FIDO2 with no key) leave nothing behind; Make a sync
+  bundle from a passphrase, a post-quantum and a detached-header vault;
+  create and mount at once, a file written through the mount kept) and
+  opened on two devices (every file action, the size view, info without
+  unlocking, a wrong passphrase, a keyslot added on one device used on
+  the other, a mount from the vault menu reaching the other device),
+  Vault size > change the file list region (64 -> 32 MiB, checked with
+  `size` and `cat` afterwards), an aborted PANIC, `deniable-resize`
+  (refused without `--data-moves-visibly`, then 64 -> 16 MiB) and the
+  wizard's deniable resize (16 -> 32 MiB), each followed by a remount
+  and a read of the data, `deniable-rotate` (refused without its
+  acknowledgment, a wrong passphrase changes nothing, then a rotation
+  and a second one through the wizard, the data read back each time),
+  two foreground mounts in one run each ended with Ctrl-C, deniable
+  create / mount / remount. Uses a temporary HOME. Menu
+  positions are those of the current wizard: when a menu changes,
+  update the matching step.
+- **Sync bundles with hardware keyslots.** Both scripts also cover
+  FIDO2 and TPM 2.0 bundles when there is something to talk to:
+  - FIDO2 (wrap, direct, FIDO2 + ML-KEM, made from a FIDO2 vault, fused
+    with the TPM) with a debug build, where `LUKSBOX_TEST_FIDO2_MOCK`
+    provides a software key: run the TUI script with
+    `LUKSBOX_TEST_FAST_KDF=1 scripts/tui_scenarios.sh target/debug/luksbox`.
+    A release build skips these steps and says so.
+  - TPM 2.0 (plain, PIN, single-slot, hybrid ML-KEM, made from and
+    converted from TPM vaults, a wrong PIN refused) when
+    `TCTI_NAME_CONF` names a TPM and the build has TPM support. swtpm
+    in a container gives both on any Linux machine:
+
+    ```bash
+    docker build -t luksbox-tpm-test - <<'EOF'
+    FROM ubuntu:26.04
+    RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          build-essential pkg-config ca-certificates libfido2-dev libssl-dev libudev-dev zlib1g-dev \
+          libtss2-dev libclang-dev clang libfuse3-dev swtpm libtss2-tcti-swtpm0 python3
+    EOF
+    # build with --features hardware inside it (CARGO_TARGET_DIR=target-tpm),
+    # start `swtpm socket --tpm2 ... --server type=unixio,path=$S` and run
+    # TCTI_NAME_CONF=swtpm:path=$S scripts/cli_scenarios.sh target-tpm/release/luksbox
+    ```
+
+    CI runs `tests/tpm_bundle.rs` (TPM, TPM + PIN, fused TPM + FIDO2,
+    TPM + FIDO2 + ML-KEM, on two devices) this way on Ubuntu 26.04.
+  - Secure Enclave (plain, + passphrase, hybrid ML-KEM, made from and
+    converted from Secure Enclave vaults, a wrong slot passphrase
+    refused; + FIDO2 with a debug build; Touch ID with
+    `LUKSBOX_TEST_TOUCH_ID=1`, touching the sensor when asked) on a Mac
+    with a Secure Enclave and a `--features hardware,fuse-t` build, as in
+    the macOS commands below. Elsewhere these steps are skipped; CI's
+    macOS runners have no Secure Enclave, so run them on a Mac before a
+    release.
+  - `luksbox-sync`'s `tests/bundle_hardware_keyslots.rs` covers every
+    hardware kind (TPM, Secure Enclave and FIDO2 with their PIN, Touch
+    ID, passphrase, fused and post-quantum variants) at the bundle layer
+    with the mock TPM, Secure Enclave and authenticator, on any machine:
+    converted, opened on a second device with the same chip or key,
+    refused by another one.
+- **`bench_transfer.sh`**: `put` / `get` throughput of one file per
+  vault kind, with a plain copy as reference. Reading the numbers:
+  `docs/PERFORMANCE.md`.
+
+**On macOS** the scripts run with the stock `/bin/bash` (3.2) and BSD
+tools; nothing from Homebrew is needed beyond the build dependencies.
+Build the flavour users get, with FUSE-T and the Secure Enclave:
+
+```bash
+cargo build --release -p luksbox-cli --no-default-features --features hardware,fuse-t
+scripts/cli_scenarios.sh target/release/luksbox
+scripts/tui_scenarios.sh target/release/luksbox   # mount steps run through FUSE-T
+```
+
+The binary finds `libfuse-t.dylib` through the rpath its build script
+adds; the Rust test binaries of `luksbox-mount` and the other crates
+still need `DYLD_FALLBACK_LIBRARY_PATH=/usr/local/lib` (plus
+`$(brew --prefix libfido2)/lib`), as in CI. With FUSE-T, the TUI script
+answers the macOS-only "private mountpoint" question and does not expect
+luksbox's own Ctrl-C message (FUSE-T handles the signal). Checked on
+macOS 26 / FUSE-T 1.2.9 with the earlier 233- and 35-step versions
+(before the sync bundle creation steps), 0 failures.
+
+The GUI's opt-in sandbox for its FUSE-T helper has a test that mounts
+through it for real (`sandbox-exec` with the shipped profile, an anchor
+in another folder, a write, unmount, read back); it runs when
+`LUKSBOX_TEST_HELPER` names a `luksbox` binary built with `fuse-t`, and
+is skipped otherwise:
+
+```bash
+LUKSBOX_TEST_HELPER=$PWD/target/release/luksbox cargo test --release -p luksbox-gui \
+  --no-default-features --features hardware,fuse-t helper_command_tests
+```
 
 ## Security regression tests, the hard CI gate
 

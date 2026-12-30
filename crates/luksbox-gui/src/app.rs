@@ -75,6 +75,8 @@ enum View {
     Unlock,
     Browser,
     Keyslots,
+    /// Earlier versions of the open sync bundle.
+    Versions,
     Panic,
     About,
 }
@@ -92,6 +94,8 @@ enum View {
 enum NavigateAction {
     OpenRecent(RecentVault),
     OpenPicker,
+    /// Pick a sync bundle folder (`.lbxs`) instead of a vault file.
+    OpenBundlePicker,
     /// Go straight to the Unlock view with the path field empty,
     /// no `rfd::FileDialog` involved. Escape hatch for users whose
     /// system file picker doesn't open (e.g. Fedora installs
@@ -366,7 +370,20 @@ enum CipherChoice {
 // ---- form state -----------------------------------------------------------
 
 struct CreateForm {
+    /// Create a sync bundle folder (`.lbxs`) instead of a vault file:
+    /// `path` is then the bundle folder to create. The vault is built
+    /// in a private staging folder and converted (`BundleCreate`).
+    as_bundle: bool,
     path: String,
+    /// Size of the encrypted metadata region, MiB. Every save rewrites it
+    /// in full (twice, with its mirror), so a smaller one makes saves
+    /// cheaper on slow storage, at the cost of how many files the vault
+    /// can ever hold (the region cannot grow later).
+    metadata_mib: u64,
+    /// Second entry of the new passphrase: a typo at creation made a vault
+    /// nobody can open (the form opens the vault right after, so the
+    /// mistake showed only at the next unlock).
+    passphrase_confirm: Zeroizing<String>,
     use_detached: bool,
     header_path: String,
     cipher: CipherChoice,
@@ -452,11 +469,14 @@ struct CreateForm {
 impl Default for CreateForm {
     fn default() -> Self {
         Self {
+            as_bundle: false,
             path: String::new(),
+            metadata_mib: 64,
             use_detached: false,
             header_path: String::new(),
             cipher: CipherChoice::AesSiv,
             kind: CreateKind::Passphrase,
+            passphrase_confirm: Zeroizing::default(),
             passphrase: Zeroizing::default(),
             backup_passphrase: Zeroizing::default(),
             pin: Zeroizing::default(),
@@ -565,6 +585,13 @@ struct RotateSlotInput {
 struct RotateForm {
     entries: Vec<RotateSlotInput>,
     kdf: KdfStrength,
+    /// A deniable vault: one entry (the unlocked slot), typed twice, and
+    /// checked against the encrypted slot before anything changes; the
+    /// KDF strength stays the one it unlocks with.
+    deniable: bool,
+    confirm: Zeroizing<String>,
+    /// "Other slots stop working" read and accepted (deniable only).
+    deniable_ack: bool,
 }
 
 /// Form state for the "+ Add FIDO2 keyslot" modal. Wraps the PIN
@@ -827,6 +854,14 @@ enum EmptyPassphraseTarget {
     CreateVaultSeed,
 }
 
+/// A vault being created as a sync bundle: built as a vault file in
+/// `staging` (a private folder outside any synced folder, see
+/// `sync_gui::new_staging_dir`), then converted into `dest`.
+struct BundleCreate {
+    dest: PathBuf,
+    staging: PathBuf,
+}
+
 /// State for the "Forget this vault from history?" modal. The related
 /// file list is scanned once when the modal opens (not every frame);
 /// each entry carries its "delete it too" checkbox state, pre-ticked
@@ -838,6 +873,11 @@ struct ForgetRecentState {
     /// Opened from "Delete vault..." rather than the X / "Forget": same
     /// choices, worded and ordered for deleting.
     delete: bool,
+    /// The entry is a sync bundle folder: deleting it goes through
+    /// `sync_gui::delete_bundle`, after `confirmed`.
+    bundle: bool,
+    /// "Deleted on every device" acknowledged (bundles only).
+    confirmed: bool,
 }
 
 /// State for the 3-factor "Add hybrid TPM + FIDO2 + ML-KEM" modal.
@@ -936,7 +976,35 @@ impl AddHybridPqFido2Form {
 /// essential for the FIDO2 touch overlay (and any spinner) to render.
 type VaultRet<T> = (OpenedVault, Result<T, String>);
 
+/// State of the Versions view (`View::Versions`).
+#[derive(Default)]
+struct VersionsState {
+    /// `None` while loading.
+    list: Option<Result<Vec<crate::sync_gui::Version>, String>>,
+    selected: Option<usize>,
+    /// The selected version, opened read-only (`None` while opening, and
+    /// while a restore runs on it).
+    view: Option<luksbox_vfs::Vfs>,
+    view_error: Option<String>,
+    /// Folder shown inside the selected version.
+    cwd: String,
+    /// `cwd`'s entries `(name, is folder, size)`, folders first; read
+    /// once per folder (a size can take a decryption).
+    rows: Option<Result<Vec<(String, bool, u64)>, String>>,
+    rx: Option<Receiver<VersionsMsg>>,
+}
+
+enum VersionsMsg {
+    List(Result<Vec<crate::sync_gui::Version>, String>),
+    Opened(usize, Result<luksbox_vfs::Vfs, String>),
+}
+
 enum Pending {
+    /// Make sync bundle... (the whole vault copied into the bundle).
+    MakeBundle {
+        rx: std::sync::mpsc::Receiver<(OpenedVault, Result<String, String>)>,
+        dest: PathBuf,
+    },
     /// Background re-enumeration of FIDO2 devices. Result is the
     /// fresh `(path, label)` list. Triggered at startup and when the
     /// user clicks "Refresh FIDO2" or the device dropdown's
@@ -983,7 +1051,16 @@ enum Pending {
         dest: String,
     },
     GetFile {
-        rx: Receiver<VaultRet<u64>>,
+        rx: Receiver<VaultRet<ops::Extracted>>,
+    },
+    /// Rewriting the vault with a new file list region size: `(old, new)`.
+    ResizeMetadata {
+        rx: Receiver<VaultRet<(u64, u64)>>,
+    },
+    /// Copying a file or folder from an earlier version of a sync
+    /// bundle back into the vault; the version's view comes back too.
+    Restore {
+        rx: Receiver<(OpenedVault, luksbox_vfs::Vfs, Result<String, String>)>,
     },
     EnrollPassphrase {
         rx: Receiver<VaultRet<usize>>,
@@ -1038,7 +1115,9 @@ enum Pending {
     /// Master-key rotation in flight. The worker owns the moved-out
     /// `OpenedVault` and returns it on Ok; we re-install the vault
     /// into `self.vault` in the poll handler.
-    RotateMvk(Receiver<Result<OpenedVault, String>>),
+    /// Err((Some(vault), why)): refused before anything changed, the
+    /// vault stays open.
+    RotateMvk(Receiver<Result<OpenedVault, (Option<OpenedVault>, String)>>),
 }
 
 impl Pending {
@@ -1083,7 +1162,8 @@ impl Pending {
                 ..
             } => format!("creating vault + sealing under the local {slot_label}..."),
             Pending::PutFile { .. } => "encrypting file...".to_string(),
-            Pending::PutPaths { .. } => "encrypting the dropped files...".to_string(),
+            Pending::PutPaths { .. } => "encrypting the files...".to_string(),
+            Pending::MakeBundle { .. } => "making the sync bundle...".to_string(),
             Pending::FindDeniableSlots { .. } => {
                 "deriving the key from that passphrase (Argon2id) to find its slot...".to_string()
             }
@@ -1091,6 +1171,10 @@ impl Pending {
                 "deriving the envelope key (Argon2id) to identify the keyslot...".to_string()
             }
             Pending::GetFile { .. } => "decrypting...".to_string(),
+            Pending::ResizeMetadata { .. } => {
+                "rewriting the vault with the new file list region...".to_string()
+            }
+            Pending::Restore { .. } => "copying it back from the earlier version...".to_string(),
             Pending::EnrollPassphrase { .. } => {
                 "stretching passphrase with Argon2id...".to_string()
             }
@@ -1241,6 +1325,14 @@ pub struct LuksboxApp {
     /// Triggers the confirm-forget modal. The path is the recent
     /// entry to remove; cleared on Cancel or after Forget runs.
     pending_forget_recent: Option<ForgetRecentState>,
+    /// A browser entry waiting for the user to confirm its deletion:
+    /// `(name in the current folder, is a folder)`. Delete used to act at
+    /// once, with no undo outside sync-bundle versions.
+    pending_delete: Option<(String, bool)>,
+    /// The sync bundle the pending create turns into, if any.
+    creating_bundle: Option<BundleCreate>,
+    /// The Versions view, while shown.
+    versions: Option<VersionsState>,
     /// Path of the vault this window has open, kept while a worker
     /// thread or the mount holds it (`vault` is `None` then). The
     /// recent list refuses to delete that file.
@@ -1253,6 +1345,11 @@ pub struct LuksboxApp {
     /// behavior). Per-vault-session, not persisted across opens --
     /// the user explicitly re-ticks each time they want eager flush.
     mount_sync_mode: bool,
+    /// FUSE-T only: the next mount refuses macOS's `._*` files (CLI
+    /// `--no-apple-double`). Off by default and reset by each mount, like
+    /// `mount_sync_mode`: with it on, `cp` of a file that has extended
+    /// attributes fails.
+    mount_no_apple_double: bool,
     passgen_dialog: Option<PassgenDialog>,
     add_passphrase_modal: Option<AddPassphraseForm>,
     /// PIN typed into the "add FIDO2 keyslot" modal. Wrapped in
@@ -1314,6 +1411,12 @@ pub struct LuksboxApp {
     rename_target: Option<RenameTarget>,
     /// Highlighted row of the vault browser (entry name in `cwd`).
     browser_selected: Option<String>,
+    /// The page drawn last frame, and a counter bumped whenever the page
+    /// changes: the main scroll areas take it in their id, so every page
+    /// opens at its top (they shared one scroll position, so Keyslots
+    /// opened scrolled to wherever the create form had been left).
+    page_seen: View,
+    page_visit: u64,
     /// Keyslots view state for a deniable vault.
     deniable_keyslots: DeniableKeyslotsUi,
     mount_status: Option<MountStatus>,
@@ -1342,6 +1445,9 @@ pub struct LuksboxApp {
     /// The user picked "Unmount and quit" in the close modal: close
     /// the window as soon as the mount session ends.
     quit_after_unmount: bool,
+    /// The window was closed while a job ran on the vault: leave once it
+    /// is done instead of killing it halfway (an import, a rotation).
+    quit_after_pending: bool,
     /// The user picked "Quit without unmounting": let the next close
     /// request through unchallenged.
     force_close: bool,
@@ -1355,6 +1461,16 @@ pub struct LuksboxApp {
     prefs: preferences::Preferences,
     /// "Vault size" dialog of the open vault.
     size_dialog: Option<SizeDialog>,
+    /// The vault size report the size dialog shows, recomputed at most
+    /// every second: `space_report` walks every chunk reference, and the
+    /// dialog ran it on every frame.
+    space_report_cache: Option<(
+        std::time::Instant,
+        luksbox_vfs::SpaceReport,
+        luksbox_vfs::MetadataBudgetStatus,
+    )>,
+    /// `draw_recent_item`'s per-path `(checked at, is a bundle, missing)`.
+    recent_state_cache: std::collections::HashMap<PathBuf, (std::time::Instant, bool, bool)>,
     /// "Give back free space?" asked before locking a vault (Ask mode).
     shrink_prompt: Option<ShrinkPrompt>,
     /// Free space on the disk of the last directory asked, refreshed
@@ -1536,6 +1652,10 @@ struct PathPrompt {
 enum PathPromptAction {
     MountAt,
     AddFile,
+    /// Recursive import of a typed local folder.
+    AddFolder,
+    /// Folder to put the sync bundle made from the open vault in.
+    MakeBundleIn,
     /// Recursive extract of the named directory into a typed folder.
     ExtractDirInto(String),
     /// Extract the named file to a typed destination path.
@@ -1673,6 +1793,9 @@ enum MountBackend {
         /// flock, a missing libfuse-t.dylib, a mountpoint that's
         /// suddenly unwritable, etc.).
         stderr: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        /// A sync bundle: the helper publishes at unmount and says so on
+        /// its stderr (`bundle_unmount_summary`).
+        bundle: bool,
     },
 }
 
@@ -1717,7 +1840,7 @@ const GIO_CANDIDATES: &[&str] = &["/usr/bin/gio", "/bin/gio", "/usr/local/bin/gi
 /// at a standard location. Never falls back to a `$PATH` lookup; the
 /// caller simply reports the direct unmount error instead.
 #[cfg(all(unix, not(target_os = "macos")))]
-fn resolved_gio_program() -> Option<std::path::PathBuf> {
+pub(crate) fn resolved_gio_program() -> Option<std::path::PathBuf> {
     GIO_CANDIDATES
         .iter()
         .map(std::path::Path::new)
@@ -1807,8 +1930,12 @@ impl LuksboxApp {
             tested_size_advisory_shown: false,
             recovery_report: None,
             pending_forget_recent: None,
+            pending_delete: None,
+            creating_bundle: None,
+            versions: None,
             active_vault_path: None,
             mount_sync_mode: false,
+            mount_no_apple_double: false,
             passgen_dialog: None,
             add_passphrase_modal: None,
             add_fido2_pin_modal: None,
@@ -1826,6 +1953,8 @@ impl LuksboxApp {
             mkdir_input: None,
             rename_target: None,
             browser_selected: None,
+            page_seen: View::Welcome,
+            page_visit: 0,
             deniable_keyslots: DeniableKeyslotsUi::default(),
             mount_status: None,
             pending_picker: None,
@@ -1833,10 +1962,13 @@ impl LuksboxApp {
             nav_after_unmount: None,
             close_confirm: false,
             quit_after_unmount: false,
+            quit_after_pending: false,
             force_close: false,
             clipboard_guard: None,
             prefs: preferences::load(),
             size_dialog: None,
+            space_report_cache: None,
+            recent_state_cache: std::collections::HashMap::new(),
             shrink_prompt: None,
             free_space_cache: None,
             pending_clipboard_warning: None,
@@ -1880,28 +2012,33 @@ impl LuksboxApp {
         // Collect everything off `v` first so the mutable borrow on
         // self.vault is released before any toast_warn call (which
         // also borrows &mut self).
-        let (pct, beyond_tested) = {
+        let (pct, beyond_tested, saved, remedy) = {
             let Some(v) = self.vault.as_mut() else {
                 return;
             };
-            let _ = v.vfs.flush();
-            let pct = v.vfs.metadata_budget_status().used_pct();
+            let saved = v.vfs.flush();
+            // What new entries are refused on: the room kept for the free
+            // list never refuses anything (a save drops what does not fit).
+            let pct = v.vfs.metadata_budget_status().entries_used_pct();
             let beyond_tested = v.vfs.is_beyond_tested_size();
-            (pct, beyond_tested)
+            (pct, beyond_tested, saved, v.vfs.file_list_remedy())
         };
+        // A failed save was ignored: the success toast of the operation
+        // stood while the change was not on disk.
+        if let Err(e) = saved {
+            self.toast_err(format!("the change could not be saved: {e}"));
+        }
         if pct >= 90 && self.metadata_warned_pct < 90 {
             self.metadata_warned_pct = pct;
             self.toast_warn(format!(
-                "Vault metadata region at {pct}% capacity. \
-                 Further writes may fail. Consider archiving content \
-                 or migrating to a new vault with a larger --metadata-size."
+                "This vault's file list is {pct}% full: new files will soon be \
+                 refused. To make room: {remedy}."
             ));
         } else if pct >= 75 && self.metadata_warned_pct < 75 {
             self.metadata_warned_pct = pct;
             self.toast_warn(format!(
-                "Vault metadata region at {pct}% capacity. \
-                 If many more files are expected, plan a migration to a \
-                 vault created with a larger --metadata-size."
+                "This vault's file list is {pct}% full. If many more files are \
+                 expected: {remedy}."
             ));
         }
         // Tested-boundary advisory. v0.2.1 was ground-truth tested up
@@ -1941,7 +2078,7 @@ impl LuksboxApp {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let r = file_dialog::save_file(
-                rfd::FileDialog::new()
+                file_dialog::Dialog::new()
                     .set_title(&title)
                     .set_file_name(&default_name),
             );
@@ -1957,7 +2094,7 @@ impl LuksboxApp {
         let title = title.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let r = file_dialog::pick_file(rfd::FileDialog::new().set_title(&title));
+            let r = file_dialog::pick_file(file_dialog::Dialog::new().set_title(&title));
             let _ = tx.send(r);
         });
         self.pending_picker = Some(PendingPicker { rx, target });
@@ -2042,25 +2179,40 @@ impl LuksboxApp {
         match v.vfs.lookup_path(&self.cwd) {
             Ok(id) => match v.vfs.readdir(id) {
                 Ok(mut entries) => {
-                    // Folders first, then by name, like file managers.
-                    entries.sort_by(|a, b| {
-                        (a.kind != InodeKind::Directory)
-                            .cmp(&(b.kind != InodeKind::Directory))
-                            .then_with(|| a.name.cmp(&b.name))
+                    // Folders first, then by name ignoring case, like file
+                    // managers (exact name as the tie-break).
+                    entries.sort_by_cached_key(|e| {
+                        (
+                            e.kind != InodeKind::Directory,
+                            e.name.to_lowercase(),
+                            e.name.clone(),
+                        )
                     });
+                    // An entry whose size cannot be read (a damaged chunk 0
+                    // in a hide-size vault) is listed with size 0 and
+                    // reported; it used to stop the listing there, hiding
+                    // every entry after it.
+                    let mut unreadable = 0usize;
+                    let mut first_err = None;
                     for ent in entries {
-                        let st = match v.vfs.stat(ent.id) {
-                            Ok(s) => s,
+                        let size = match v.vfs.stat(ent.id) {
+                            Ok(s) => s.size,
                             Err(e) => {
-                                self.listing_err = Some(e.to_string());
-                                return;
+                                unreadable += 1;
+                                first_err.get_or_insert_with(|| format!("{}: {e}", ent.name));
+                                0
                             }
                         };
                         self.listing.push(DirEntry {
                             name: ent.name,
                             kind: ent.kind,
-                            size: st.size,
+                            size,
                         });
+                    }
+                    if let Some(e) = first_err {
+                        self.listing_err = Some(format!(
+                            "{unreadable} entr(ies) could not be read (shown with size 0), e.g. {e}"
+                        ));
                     }
                 }
                 Err(e) => self.listing_err = Some(e.to_string()),
@@ -2129,6 +2281,20 @@ impl eframe::App for LuksboxApp {
         // Drive pending ops; repaint quickly while one is in flight.
         self.poll_pending(&ctx);
         self.poll_mount();
+        // Sync bundles: publish saved changes shortly after they are
+        // made; show what the open found.
+        if self.vault.is_some() {
+            crate::sync_gui::tick();
+            for n in crate::sync_gui::take_notices() {
+                self.toast_ok(n);
+            }
+            for n in crate::sync_gui::take_cloud_notes() {
+                self.toast_warn(n);
+            }
+            for n in crate::sync_gui::take_env_notes() {
+                self.toast_warn(n);
+            }
+        }
         // Files dropped on a native Wayland window arrive from our own
         // listener rather than egui's input; route them like a drop on
         // the browser, and tell the user when they land anywhere else.
@@ -2170,6 +2336,59 @@ impl eframe::App for LuksboxApp {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_confirm = true;
+        } else if ctx.input(|i| i.viewport().close_requested())
+            && self.pending.is_some()
+            && !self.force_close
+        {
+            // A job holds the vault (import, extract, rotation, enroll,
+            // create...): closing now killed it halfway, which for an
+            // in-place rotation of a detached-header vault corrupts it.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.quit_after_pending {
+                self.toast_ok("an operation is in progress; LUKSbox closes when it is done");
+            }
+            self.quit_after_pending = true;
+        } else if ctx.input(|i| i.viewport().close_requested())
+            && self.mount_status.is_none()
+            && !self.force_close
+            && (self.vault.is_some() || crate::sync_gui::finishing())
+        {
+            // Quitting with a vault open: save it and, for a sync bundle,
+            // publish what was saved and release the lease, as Lock does.
+            // Quitting used to skip that, so the last changes were not
+            // uploaded and other devices kept seeing the vault as open.
+            // The upload runs in the background; the window closes when
+            // it is done.
+            if self.vault.is_some() {
+                self.lock_and_drop_vault();
+            }
+            if crate::sync_gui::finishing() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.toast_ok("uploading the last changes; LUKSbox closes when they are uploaded");
+                self.quit_after_pending = true;
+            }
+        }
+        if let Some(msg) = crate::sync_gui::poll_finishing()
+            && let Some(msg) = msg
+        {
+            self.toast_ok(msg);
+        }
+        if self.quit_after_pending && self.pending.is_none() && !crate::sync_gui::finishing() {
+            self.quit_after_pending = false;
+            if self.vault.is_some() && self.mount_status.is_none() {
+                self.lock_and_drop_vault();
+            }
+            if !crate::sync_gui::finishing() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.quit_after_pending = true;
+            }
+        }
+        // A sync bundle publishes from `sync_gui::tick`, which runs in a
+        // frame: keep frames coming while one is open, or an idle window
+        // never uploaded its last change.
+        if crate::sync_gui::session_active() {
+            ctx.request_repaint_after(Duration::from_secs(5));
         }
         if self.quit_after_unmount && self.mount_status.is_none() {
             // The unmount requested from the close modal has finished
@@ -2216,7 +2435,7 @@ impl eframe::App for LuksboxApp {
             .frame(
                 Frame::default()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .inner_margin(Margin {
                         left: 14,
                         right: 14,
@@ -2231,6 +2450,10 @@ impl eframe::App for LuksboxApp {
         // ui.horizontal at the top, easier to reason about than nested
         // Panel::bottom calls and not subject to egui panel-layout
         // surprises.
+        if self.view != self.page_seen {
+            self.page_seen = self.view;
+            self.page_visit += 1;
+        }
         egui::CentralPanel::default()
             .frame(Frame::default().fill(theme::BG).inner_margin(Margin {
                 left: 8,
@@ -2244,6 +2467,7 @@ impl eframe::App for LuksboxApp {
                 View::Unlock => self.draw_unlock(ui),
                 View::Browser => self.draw_browser(ui),
                 View::Keyslots => self.draw_keyslots(ui),
+                View::Versions => self.draw_versions(ui),
                 View::Panic => self.draw_panic(ui),
                 View::About => self.draw_about(ui),
             });
@@ -2303,7 +2527,16 @@ impl LuksboxApp {
                 Err(_) => {}
             },
             Pending::Create { rx, needs_touch } => match rx.try_recv() {
-                Ok(Ok(opened)) => {
+                Ok(Ok(mut opened)) if self.creating_bundle.is_some() => {
+                    let warning = opened.create_warning.take();
+                    if self.finish_bundle_create(opened)
+                        && let Some(w) = warning
+                    {
+                        self.toast_err(w);
+                    }
+                }
+                Ok(Ok(mut opened)) => {
+                    let warning = opened.create_warning.take();
                     // R15-I2: `recent::upsert` never records a deniable
                     // vault; the create paths label it with the plain
                     // cipher name, so mark it here from the container.
@@ -2347,12 +2580,21 @@ impl LuksboxApp {
                     });
                     self.recent_list = recent::load();
                     self.toast_ok("vault created");
+                    if let Some(w) = warning {
+                        self.toast_err(w);
+                    }
                 }
-                Ok(Err(e)) => self.toast_err(e),
+                Ok(Err(e)) => {
+                    self.discard_bundle_staging();
+                    self.toast_err(e);
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.pending = Some(Pending::Create { rx, needs_touch });
                 }
-                Err(_) => self.toast_err("create task crashed"),
+                Err(_) => {
+                    self.discard_bundle_staging();
+                    self.toast_err("create task crashed");
+                }
             },
             // Atomic create+enroll: same install path as Pending::Create
             // when it succeeds; on failure, the worker has already
@@ -2362,7 +2604,16 @@ impl LuksboxApp {
                 needs_touch,
                 slot_label,
             } => match rx.try_recv() {
-                Ok(Ok(opened)) => {
+                Ok(Ok(mut opened)) if self.creating_bundle.is_some() => {
+                    let warning = opened.create_warning.take();
+                    if self.finish_bundle_create(opened)
+                        && let Some(w) = warning
+                    {
+                        self.toast_err(w);
+                    }
+                }
+                Ok(Ok(mut opened)) => {
+                    let warning = opened.create_warning.take();
                     // R15-I2: `recent::upsert` never records a deniable
                     // vault; the create paths label it with the plain
                     // cipher name, so mark it here from the container.
@@ -2402,8 +2653,14 @@ impl LuksboxApp {
                     });
                     self.recent_list = recent::load();
                     self.toast_ok(format!("vault created with {slot_label} keyslot"));
+                    if let Some(w) = warning {
+                        self.toast_err(w);
+                    }
                 }
-                Ok(Err(e)) => self.toast_err(e),
+                Ok(Err(e)) => {
+                    self.discard_bundle_staging();
+                    self.toast_err(e);
+                }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.pending = Some(Pending::CreateWithTpmBootstrap {
                         rx,
@@ -2411,7 +2668,10 @@ impl LuksboxApp {
                         slot_label,
                     });
                 }
-                Err(_) => self.toast_err("TPM bootstrap task crashed"),
+                Err(_) => {
+                    self.discard_bundle_staging();
+                    self.toast_err("TPM bootstrap task crashed");
+                }
             },
             Pending::Unlock { rx, needs_touch } => match rx.try_recv() {
                 Ok(Ok(opened)) => {
@@ -2504,6 +2764,23 @@ impl LuksboxApp {
                 }
                 Err(_) => self.toast_err("keyslot identification crashed"),
             },
+            Pending::MakeBundle { rx, dest } => match rx.try_recv() {
+                Ok((vault, result)) => {
+                    self.vault = Some(vault);
+                    match result {
+                        Ok(_) => self.toast_ok(format!(
+                            "Sync bundle created at {}. Lock this vault and open the bundle \
+                             (Welcome > Open sync bundle) to use it from now on.",
+                            dest.display()
+                        )),
+                        Err(e) => self.toast_err(format!("could not create the sync bundle: {e}")),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.pending = Some(Pending::MakeBundle { rx, dest });
+                }
+                Err(_) => self.toast_err("sync bundle task crashed"),
+            },
             Pending::PutPaths { rx, dest } => match rx.try_recv() {
                 Ok((vault, sum)) => {
                     self.vault = Some(vault);
@@ -2527,9 +2804,17 @@ impl LuksboxApp {
                     }
                     if !sum.skipped.is_empty() {
                         self.toast_warn(format!(
-                            "skipped {} symlink(s) or special file(s) (not followed), e.g. {}",
+                            "skipped {} entr(ies): symlinks and special files (not followed), \
+                             or the vault's own file, e.g. {}",
                             sum.skipped.len(),
                             sum.skipped[0].display()
+                        ));
+                    }
+                    if let Some((p, why)) = sum.not_imported.first() {
+                        self.toast_warn(format!(
+                            "{} entr(ies) not imported, e.g. {}: {why}",
+                            sum.not_imported.len(),
+                            p.display()
                         ));
                     }
                     self.refresh_listing();
@@ -2539,11 +2824,57 @@ impl LuksboxApp {
                 }
                 Err(_) => self.toast_err("import task crashed"),
             },
+            Pending::Restore { rx } => match rx.try_recv() {
+                Ok((vault, view, result)) => {
+                    self.vault = Some(vault);
+                    if let Some(st) = self.versions.as_mut() {
+                        st.view = Some(view);
+                    }
+                    match result {
+                        Ok(to) => {
+                            self.toast_ok(format!("restored as {}", ops::display_name(&to)));
+                            self.refresh_listing();
+                        }
+                        Err(e) => self.toast_err(format!("restore failed: {e}")),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.pending = Some(Pending::Restore { rx });
+                }
+                Err(_) => self.toast_err("restore task crashed"),
+            },
+            Pending::ResizeMetadata { rx } => match rx.try_recv() {
+                Ok((vault, result)) => {
+                    self.vault = Some(vault);
+                    self.space_report_cache = None;
+                    match result {
+                        Ok((old, new)) => self.toast_ok(format!(
+                            "file list region resized from {} to {}",
+                            format_size(old),
+                            format_size(new)
+                        )),
+                        Err(e) => self.toast_err(format!("could not resize the file list: {e}")),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.pending = Some(Pending::ResizeMetadata { rx });
+                }
+                Err(_) => self.toast_err("resize task crashed"),
+            },
             Pending::GetFile { rx } => match rx.try_recv() {
                 Ok((vault, result)) => {
                     self.vault = Some(vault);
                     match result {
-                        Ok(bytes) => self.toast_ok(format!("extracted {bytes} bytes")),
+                        Ok(done) => {
+                            self.toast_ok(format!("extracted {} bytes", done.bytes));
+                            if let Some((p, why)) = done.skipped.first() {
+                                self.toast_warn(format!(
+                                    "{} entr(ies) not extracted, e.g. {}: {why}",
+                                    done.skipped.len(),
+                                    ops::display_name(p)
+                                ));
+                            }
+                        }
                         Err(e) => self.toast_err(e),
                     }
                 }
@@ -2768,7 +3099,14 @@ impl LuksboxApp {
                     self.vault = Some(reopened);
                     self.toast_ok("OK master key rotated");
                 }
-                Ok(Err(e)) => {
+                Ok(Err((Some(unchanged), e))) => {
+                    // Refused before anything changed (a deniable
+                    // passphrase that does not open its slot): the vault
+                    // stays open.
+                    self.vault = Some(unchanged);
+                    self.toast_err(format!("rotation refused: {e}"));
+                }
+                Ok(Err((None, e))) => {
                     // Rotation failed (or was aborted). The worker
                     // moved the vault out; without the OpenedVault
                     // back we have to drop to Welcome, same shape
@@ -2823,17 +3161,35 @@ impl LuksboxApp {
                 {
                     self.request_navigate(NavigateAction::GoCreate);
                 }
-                if ui
-                    .add_sized([sidebar_w, 32.0], ghost_button("Open existing..."))
+                let open_btn = ui
+                    .add_sized([sidebar_w, 32.0], ghost_button("Open..."))
                     .on_hover_text(
-                        "Pick a vault via the system file browser. \
-                         On Fedora / Wayland this requires xdg-desktop-portal-gtk; \
-                         if the browser doesn't appear, use 'Type path manually'.",
-                    )
-                    .clicked()
-                {
-                    self.request_navigate(NavigateAction::OpenPicker);
-                }
+                        "Pick a vault file or a sync bundle folder via the system \
+                         file browser. On Fedora / Wayland this requires \
+                         xdg-desktop-portal-gtk; if the browser doesn't appear, \
+                         use 'Type path manually'.",
+                    );
+                egui::Popup::menu(&open_btn).width(sidebar_w).show(|ui| {
+                    if ui
+                        .button("Vault file (.lbx)...")
+                        .on_hover_text("A vault stored as a single file.")
+                        .clicked()
+                    {
+                        self.request_navigate(NavigateAction::OpenPicker);
+                        ui.close();
+                    }
+                    if ui
+                        .button("Sync bundle (.lbxs folder)...")
+                        .on_hover_text(
+                            "A vault kept as a folder in Dropbox, Google Drive, \
+                                 OneDrive, iCloud Drive, Nextcloud or Syncthing.",
+                        )
+                        .clicked()
+                    {
+                        self.request_navigate(NavigateAction::OpenBundlePicker);
+                        ui.close();
+                    }
+                });
                 if ui
                     .add_sized([sidebar_w, 28.0], ghost_button("Type path manually..."))
                     .on_hover_text(
@@ -2935,7 +3291,7 @@ impl LuksboxApp {
             // same hover hint as the old single-device path.
             let resp = Frame::new()
                 .fill(theme::DIM.linear_multiply(0.08))
-                .stroke(Stroke::new(1.0, theme::DIM))
+                .stroke(Stroke::new(1.0_f32, theme::DIM))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
@@ -3037,9 +3393,19 @@ impl LuksboxApp {
     }
 
     fn draw_recent_item(&mut self, ui: &mut egui::Ui, r: &RecentVault) {
-        // Cheap stat: the path-not-found state is one syscall per
-        // recent entry per repaint, only about 20 entries max, so OK.
-        let missing = !r.path.is_file();
+        // Whether the entry still exists, checked at most every 5 s per
+        // path: a stat on every repaint stalled the whole window when an
+        // entry lives on a network share that does not answer.
+        let (is_bundle, missing) = match self.recent_state_cache.get(&r.path) {
+            Some((t, b, m)) if t.elapsed() < Duration::from_secs(5) => (*b, *m),
+            _ => {
+                let b = crate::sync_gui::is_bundle(&r.path);
+                let m = !b && !r.path.is_file();
+                self.recent_state_cache
+                    .insert(r.path.clone(), (std::time::Instant::now(), b, m));
+                (b, m)
+            }
+        };
         let mut want_forget = false;
         let mut want_delete = false;
         let mut want_open = false;
@@ -3073,7 +3439,7 @@ impl LuksboxApp {
         //      other" bug. Area sidesteps the cursor entirely.
         let frame_resp = Frame::new()
             .fill(theme::PANEL)
-            .stroke(Stroke::new(1.0, Color32::TRANSPARENT))
+            .stroke(Stroke::new(1.0_f32, Color32::TRANSPARENT))
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
@@ -3136,6 +3502,13 @@ impl LuksboxApp {
                             theme::DANGER,
                         );
                     }
+                    if is_bundle {
+                        theme::pill(
+                            ui,
+                            RichText::new("sync bundle").small().color(theme::ACCENT),
+                            theme::ACCENT,
+                        );
+                    }
                     // Factor badges (FIDO2 / hybrid-PQ / TPM) are
                     // intentionally NOT shown here. The recent list
                     // is meant to be a low-information path picker;
@@ -3161,9 +3534,9 @@ impl LuksboxApp {
                 if missing {
                     ui.label(
                         RichText::new(
-                            "file not found at this path, moved or deleted? \
+                            "not found at this path, moved or deleted? \
                              click x to forget it from this list, or move \
-                             the .lbx back to this path.",
+                             the vault back to this path.",
                         )
                         .small()
                         .color(theme::DANGER),
@@ -3212,11 +3585,15 @@ impl LuksboxApp {
                 want_forget = true;
                 ui.close();
             }
+            let hover = if is_bundle {
+                "Delete the sync bundle: your sync service then deletes it on your \
+                 other devices too"
+            } else {
+                "Delete the .lbx file (and, if you tick them, its related files) from disk"
+            };
             if ui
                 .button(RichText::new("Delete vault...").color(theme::DANGER))
-                .on_hover_text(
-                    "Delete the .lbx file (and, if you tick them, its related files) from disk",
-                )
+                .on_hover_text(hover)
                 .clicked()
             {
                 want_delete = true;
@@ -3228,7 +3605,7 @@ impl LuksboxApp {
             ui.painter().rect_stroke(
                 frame_resp.rect,
                 CornerRadius::same(6),
-                Stroke::new(1.0, theme::BORDER),
+                Stroke::new(1.0_f32, theme::BORDER),
                 egui::StrokeKind::Inside,
             );
         }
@@ -3255,8 +3632,15 @@ impl LuksboxApp {
             // or file unlink.
             self.pending_forget_recent = Some(ForgetRecentState {
                 path: r.path.clone(),
-                related: ops::related_vault_files(&r.path),
+                // Files named like a bundle folder are not its own.
+                related: if is_bundle {
+                    Vec::new()
+                } else {
+                    ops::related_vault_files(&r.path)
+                },
                 delete: want_delete,
+                bundle: is_bundle,
+                confirmed: false,
             });
         }
         ui.add_space(4.0);
@@ -3292,18 +3676,201 @@ impl LuksboxApp {
         // the picker render its directory listing verbatim. Users
         // can still type a path manually via "Type path manually..."
         // on Welcome if even this doesn't help.
-        let path =
-            match file_dialog::pick_file(rfd::FileDialog::new().set_title("Open LUKSbox vault")) {
-                Picked::Path(p) => Some(p),
-                Picked::Cancelled => None,
-                Picked::Unavailable(reason) => {
-                    // Same destination as Welcome's "Type path manually...".
-                    self.toast_err(file_dialog::unavailable_message(&reason));
-                    self.request_navigate(NavigateAction::OpenManualEntry);
-                    None
-                }
-            };
+        let path = match file_dialog::pick_file(
+            file_dialog::Dialog::new().set_title("Open LUKSbox vault"),
+        ) {
+            Picked::Path(p) => Some(p),
+            Picked::Cancelled => None,
+            Picked::Unavailable(reason) => {
+                // Same destination as Welcome's "Type path manually...".
+                self.toast_err(file_dialog::unavailable_message(&reason));
+                self.request_navigate(NavigateAction::OpenManualEntry);
+                None
+            }
+        };
         if let Some(path) = path {
+            self.start_unlock_path(path);
+        }
+    }
+
+    /// Copy the open file vault into a new sync bundle folder inside a
+    /// folder the user picks (named after the vault, `.lbxs`).
+    fn make_sync_bundle(&mut self) {
+        if self.vault.is_none() {
+            return;
+        }
+        match file_dialog::pick_folder(
+            file_dialog::Dialog::new()
+                .set_title("Folder to put the sync bundle in (for example your Dropbox)"),
+        ) {
+            Picked::Path(p) => self.make_sync_bundle_in(p),
+            Picked::Cancelled => {}
+            // Typed path, as for every other action (it only showed an
+            // error, so without a working file dialog no bundle could be
+            // made from an open vault).
+            Picked::Unavailable(reason) => self.open_path_prompt(
+                "Make sync bundle: folder to put it in (for example your Dropbox)",
+                reason,
+                PathPromptAction::MakeBundleIn,
+            ),
+        }
+    }
+
+    fn make_sync_bundle_in(&mut self, parent: PathBuf) {
+        let Some(v) = self.vault.as_mut() else { return };
+        if let Err(e) = v.vfs.flush() {
+            self.toast_err(format!("save before converting failed: {e}"));
+            return;
+        }
+        let stem = v
+            .vault_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "vault".into());
+        let dest = parent.join(format!("{stem}.lbxs"));
+        if dest.exists() {
+            self.toast_err(format!("{} already exists", dest.display()));
+            return;
+        }
+        if self.pending.is_some() {
+            self.toast_err("busy: wait for the current operation to finish");
+            return;
+        }
+        // On a worker: it reads, encrypts and writes the whole vault, which
+        // froze the window for minutes on a large one.
+        let Some(v) = self.vault.take() else { return };
+        let (tx, rx) = std::sync::mpsc::channel::<(OpenedVault, Result<String, String>)>();
+        let d = dest.clone();
+        std::thread::spawn(move || {
+            let mut v = v;
+            // A conversion that stopped halfway (a full disk) leaves no
+            // half bundle behind to make the next attempt "already
+            // exists": its own objects are removed, nothing else. A
+            // bundle that appeared at `d` after the check above (synced
+            // down from another device) is never deleted.
+            let r = crate::sync_gui::convert_or_clean_up(v.vfs.container_mut(), &d);
+            let _ = tx.send((v, r));
+        });
+        self.pending = Some(Pending::MakeBundle { rx, dest });
+    }
+
+    /// Second half of New vault > Sync bundle: convert the vault just
+    /// created in the staging folder into the bundle folder, delete the
+    /// staging copy, and open the bundle with the vault's master key
+    /// (nothing is asked again). Falls back to the bundle's unlock form
+    /// if that open fails.
+    /// `true` once the bundle exists (opened or not).
+    fn finish_bundle_create(&mut self, mut opened: ops::OpenedVault) -> bool {
+        let Some(job) = self.creating_bundle.take() else {
+            return false;
+        };
+        let converted = opened
+            .vfs
+            .flush()
+            .map_err(|e| crate::sync_gui::ConvertError {
+                message: format!("save failed: {e}"),
+                created_folder: false,
+            })
+            .and_then(|_| crate::sync_gui::convert(opened.vfs.container_mut(), &job.dest));
+        let mvk = opened.vfs.container().mvk_clone();
+        let entry = RecentVault {
+            path: job.dest.clone(),
+            header_path: None,
+            anchor_path: None,
+            last_opened: Some(ops::now_unix()),
+            cipher: opened.cipher_label.clone(),
+            has_fido2: opened.has_fido2,
+            has_hybrid_pq: opened.has_hybrid_pq,
+            has_tpm: opened.has_tpm,
+        };
+        // Close the staging vault before deleting its files.
+        drop(opened);
+        let _ = std::fs::remove_dir_all(&job.staging);
+        if let Err(e) = converted {
+            // Only a folder this conversion made is called incomplete: a
+            // bundle that appeared there meanwhile is someone else's.
+            let leftover = if e.created_folder && job.dest.exists() {
+                format!(
+                    " Delete the incomplete folder {} before trying again.",
+                    job.dest.display()
+                )
+            } else {
+                String::new()
+            };
+            self.toast_err(format!("could not create the sync bundle: {e}.{leftover}"));
+            return false;
+        }
+        self.create = CreateForm::default();
+        recent::upsert(entry.clone());
+        self.recent_list = recent::load();
+        match crate::sync_gui::open_new_bundle(&job.dest, &mvk) {
+            Ok(vfs) => {
+                self.vault = Some(ops::OpenedVault {
+                    vfs,
+                    vault_path: job.dest.clone(),
+                    header_path: None,
+                    anchor_path: None,
+                    cipher_label: entry.cipher.clone(),
+                    has_fido2: entry.has_fido2,
+                    has_hybrid_pq: entry.has_hybrid_pq,
+                    has_tpm: entry.has_tpm,
+                    deniable_fido2_recovery: None,
+                    deniable_tpm_blob_path: None,
+                    tolerated_inodes: Vec::new(),
+                    create_warning: None,
+                });
+                self.cwd = "/".into();
+                self.refresh_listing();
+                self.view = View::Browser;
+                self.toast_ok(format!("sync bundle created at {}", job.dest.display()));
+            }
+            Err(e) => {
+                self.start_unlock(entry);
+                self.toast_warn(format!(
+                    "Sync bundle created at {}, but opening it failed ({e}): unlock it to \
+                     open it.",
+                    job.dest.display()
+                ));
+            }
+        }
+        true
+    }
+
+    /// Drop the staging folder of a bundle creation that failed or was
+    /// abandoned.
+    fn discard_bundle_staging(&mut self) {
+        if let Some(job) = self.creating_bundle.take() {
+            let _ = std::fs::remove_dir_all(&job.staging);
+        }
+    }
+
+    /// Pick a sync bundle folder and go to its unlock form.
+    fn open_bundle_picker(&mut self) {
+        match file_dialog::pick_folder(
+            file_dialog::Dialog::new().set_title("Open sync bundle folder (.lbxs)"),
+        ) {
+            Picked::Path(p) => {
+                if crate::sync_gui::is_bundle(&p) {
+                    self.start_unlock_path(p);
+                } else {
+                    self.toast_err(format!(
+                        "{} is not a sync bundle folder (it has no h/ folder)",
+                        p.display()
+                    ));
+                }
+            }
+            Picked::Cancelled => {}
+            Picked::Unavailable(reason) => {
+                self.toast_err(file_dialog::unavailable_message(&reason));
+                self.request_navigate(NavigateAction::OpenManualEntry);
+            }
+        }
+    }
+
+    /// Unlock form for `path` (a vault file or a sync bundle folder),
+    /// keeping what the recent list knows about it.
+    fn start_unlock_path(&mut self, path: PathBuf) {
+        {
             let mut entry = RecentVault {
                 path: path.clone(),
                 header_path: None,
@@ -3391,6 +3958,7 @@ impl LuksboxApp {
     /// Resets browser-local state (cwd, listing) so a subsequent
     /// unlock starts clean.
     fn lock_and_drop_vault(&mut self) {
+        self.versions = None;
         if let Some(mut v) = self.vault.take() {
             let _ = v.vfs.flush();
             if self.prefs.shrink_on_close == preferences::ShrinkOnClose::Always
@@ -3403,6 +3971,12 @@ impl LuksboxApp {
                     format_size(freed)
                 ));
             }
+        }
+        // A sync bundle publishes what was saved (and merges what other
+        // devices published) once the vault is closed, in the background:
+        // the result arrives as a toast (`poll_finishing` in `ui`).
+        if self.mount_status.is_none() && crate::sync_gui::finish_in_background() {
+            self.toast_ok("Sync bundle: uploading the last changes in the background");
         }
         self.cwd = "/".into();
         self.listing.clear();
@@ -3423,6 +3997,8 @@ impl LuksboxApp {
         // the next session without a stale modal anchored to a
         // previously-pending path.
         self.pending_forget_recent = None;
+        // Same for a delete still waiting for its confirmation.
+        self.pending_delete = None;
     }
 
     /// Entry point for any UI action that would abandon the
@@ -3469,6 +4045,7 @@ impl LuksboxApp {
         match action {
             NavigateAction::OpenRecent(r) => self.start_unlock(r),
             NavigateAction::OpenPicker => self.open_existing_picker(),
+            NavigateAction::OpenBundlePicker => self.open_bundle_picker(),
             NavigateAction::OpenManualEntry => {
                 self.unlock = UnlockForm::default();
                 self.view = View::Unlock;
@@ -3485,6 +4062,7 @@ impl LuksboxApp {
 impl LuksboxApp {
     fn draw_welcome(&mut self, ui: &mut egui::Ui) {
         ScrollArea::vertical()
+            .id_salt(("page", self.page_visit))
             .auto_shrink([false; 2])
             .show(ui, |ui| {
                 ui.add_space(40.0);
@@ -3514,6 +4092,19 @@ impl LuksboxApp {
                     if ui.add(ghost_button("Open existing vault...")).clicked() {
                         self.request_navigate(NavigateAction::OpenPicker);
                     }
+                    if ui
+                        .add(ghost_button("Open sync bundle (folder)..."))
+                        .on_hover_text(
+                            "A vault kept as a folder in Dropbox, Google Drive, OneDrive, \
+                             iCloud Drive, Nextcloud or Syncthing (made with New vault > \
+                             Sync bundle, Make sync bundle..., or `luksbox sync convert`): \
+                             only changed parts upload, edits on several devices are \
+                             merged, rollback is detected.",
+                        )
+                        .clicked()
+                    {
+                        self.request_navigate(NavigateAction::OpenBundlePicker);
+                    }
                 });
 
                 ui.add_space(34.0);
@@ -3541,7 +4132,7 @@ impl LuksboxApp {
                 };
                 Frame::new()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::ACCENT.linear_multiply(0.4)))
+                    .stroke(Stroke::new(1.0_f32, theme::ACCENT.linear_multiply(0.4)))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(18)
                     .show(ui, |ui| {
@@ -3559,7 +4150,7 @@ impl LuksboxApp {
                 ui.add_space(18.0);
                 Frame::new()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::WARN.linear_multiply(0.5)))
+                    .stroke(Stroke::new(1.0_f32, theme::WARN.linear_multiply(0.5)))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(18)
                     .show(ui, |ui| {
@@ -3630,7 +4221,7 @@ impl LuksboxApp {
                 ui.add_space(18.0);
                 Frame::new()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(18)
                     .show(ui, |ui| {
@@ -3689,7 +4280,7 @@ impl LuksboxApp {
 
         Frame::new()
             .fill(theme::PANEL)
-            .stroke(Stroke::new(1.0, theme::BORDER))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(22)
             .show(ui, |ui| {
@@ -3797,11 +4388,13 @@ impl LuksboxApp {
             }
             ui.add_space(8.0);
             ui.label(RichText::new("Create a new vault").size(20.0).strong());
+            let label = if self.create.as_bundle {
+                "Create sync bundle"
+            } else {
+                "Create vault"
+            };
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_enabled(can_submit, primary_button("Create vault"))
-                    .clicked()
-                {
+                if ui.add_enabled(can_submit, primary_button(label)).clicked() {
                     submit = true;
                 }
             });
@@ -3813,6 +4406,7 @@ impl LuksboxApp {
             // with a fresh default (the old form's `Zeroizing<String>`
             // fields zero their heap bytes on Drop).
             self.create = CreateForm::default();
+            self.discard_bundle_staging();
             self.view = View::Welcome;
             return;
         }
@@ -3820,16 +4414,74 @@ impl LuksboxApp {
             self.submit_create();
         }
 
-        ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
-            section(ui, "Vault file", |ui| {
-                ui.label(RichText::new("Vault path").color(theme::DIM).size(12.0));
+        ScrollArea::vertical()
+            .id_salt(("page", self.page_visit))
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+            section(ui, "Vault type", |ui| {
+                let was_bundle = self.create.as_bundle;
+                ui.radio_value(&mut self.create.as_bundle, false, "Vault file (.lbx)");
+                ui.label(
+                    RichText::new(
+                        "One encrypted file, for one computer at a time: a local disk, an \
+                         external drive or a USB stick.",
+                    )
+                    .color(theme::DIM)
+                    .size(12.0),
+                );
+                ui.add_space(6.0);
+                ui.radio_value(
+                    &mut self.create.as_bundle,
+                    true,
+                    "Sync bundle (.lbxs folder), experimental",
+                );
+                ui.label(
+                    RichText::new(
+                        "A folder to keep in Dropbox, Google Drive, OneDrive, iCloud Drive, \
+                         Nextcloud or Syncthing: only changed parts upload, several devices \
+                         can use it (their changes are merged), and rollback by the provider \
+                         is detected.",
+                    )
+                    .color(theme::DIM)
+                    .size(12.0),
+                );
+                if self.create.as_bundle != was_bundle {
+                    self.create.path = swap_vault_extension(&self.create.path, self.create.as_bundle);
+                }
+                if self.create.as_bundle && !was_bundle {
+                    // A bundle keeps its header in the folder and detects
+                    // rollback itself: these options do not apply (and
+                    // are hidden below).
+                    self.create.use_detached = false;
+                    self.create.header_path.clear();
+                    self.create.use_deniable = false;
+                    self.create.use_anchor = false;
+                    self.create.anchor_path.clear();
+                }
+            });
+
+            let bundle = self.create.as_bundle;
+            section(ui, if bundle { "Bundle folder" } else { "Vault file" }, |ui| {
+                ui.label(
+                    RichText::new(if bundle {
+                        "Folder to create (inside the folder your sync service syncs)"
+                    } else {
+                        "Vault path"
+                    })
+                    .color(theme::DIM)
+                    .size(12.0),
+                );
                 ui.horizontal(|ui| {
                     let (field_w, browse_w) = trailing_button_row_widths(ui, FORM_FIELD_MAX_W, 90.0);
-                    let resp = ui.add_sized(
-                        [field_w, CONTROL_H],
-                        egui::TextEdit::singleline(&mut self.create.path)
-                            .hint_text(path_hints::home("secret.lbx")),
-                    );
+                    let hint = if !bundle {
+                        path_hints::home("secret.lbx")
+                    } else if cfg!(target_os = "windows") {
+                        path_hints::home("Dropbox\\secret.lbxs")
+                    } else {
+                        path_hints::home("Dropbox/secret.lbxs")
+                    };
+                    let resp =
+                        ui.add_sized([field_w, CONTROL_H], path_edit(&mut self.create.path, hint));
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         submit_via_enter = true;
                     }
@@ -3839,12 +4491,28 @@ impl LuksboxApp {
                         // `secret`). See `open_existing_picker` for why no
                         // filter variant works cross-platform (#12).
                         && let Some(p) = self.dialog_path(file_dialog::save_file(
-                            rfd::FileDialog::new().set_title("New vault file"),
+                            file_dialog::Dialog::new().set_title(if bundle {
+                                "New sync bundle folder (for example in your Dropbox)"
+                            } else {
+                                "New vault file"
+                            }),
                         ))
                         {
-                            self.create.path = p.display().to_string();
+                            let p = p.display().to_string();
+                            self.create.path = if bundle { swap_vault_extension(&p, true) } else { p };
                         }
                 });
+                if bundle {
+                    ui.label(
+                        RichText::new(
+                            "LUKSbox creates this folder. Your other devices open it with \
+                             Open... > Sync bundle once it has synced there.",
+                        )
+                        .color(theme::FAINT)
+                        .size(12.0),
+                    );
+                    return;
+                }
                 ui.add_space(8.0);
                 // Detached-header sidecar is incompatible with deniable
                 // mode at the format level (`ops::create_vault` rejects
@@ -3864,7 +4532,7 @@ impl LuksboxApp {
                             let (field_w, browse_w) = trailing_button_row_widths(ui, FORM_FIELD_MAX_W, 90.0);
                             ui.add_sized([field_w, CONTROL_H], egui::TextEdit::singleline(&mut self.create.header_path).hint_text(path_hints::usb("secret.hdr")));
                             if ui.add_sized([browse_w, CONTROL_H], ghost_button("Browse...")).clicked()
-                                && let Some(p) = self.dialog_path(file_dialog::save_file(rfd::FileDialog::new().set_title("Header sidecar"))) {
+                                && let Some(p) = self.dialog_path(file_dialog::save_file(file_dialog::Dialog::new().set_title("Header sidecar"))) {
                                     self.create.header_path = p.display().to_string();
                                 }
                         });
@@ -3932,7 +4600,17 @@ impl LuksboxApp {
                 // factor); the variant picker restricts to the plain /
                 // Touch ID kinds there.
                 if cfg!(target_os = "macos") {
-                    ui.radio_value(&mut factor, Factor::Sep, Factor::Sep.label());
+                    let sep_ok = ops::sep_available();
+                    let r = ui.add_enabled(
+                        sep_ok,
+                        egui::RadioButton::new(factor == Factor::Sep, Factor::Sep.label()),
+                    );
+                    if r.clicked() {
+                        factor = Factor::Sep;
+                    }
+                    if !sep_ok {
+                        r.on_disabled_hover_text(ops::SEP_UNAVAILABLE);
+                    }
                 }
                 if factor != prev {
                     self.create.kind = match factor {
@@ -4117,6 +4795,7 @@ impl LuksboxApp {
                             .password(true);
                         ui.add_sized([form_width(ui), CONTROL_H], te);
                         strength_meter(ui, &self.create.passphrase);
+                        confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                         ui.add_space(6.0);
                         if ui
                             .add_sized([form_width(ui), CONTROL_H], ghost_button("Generate strong passphrase..."))
@@ -4138,6 +4817,7 @@ impl LuksboxApp {
                                 .password(true);
                             ui.add_sized([form_width(ui), CONTROL_H], te);
                             strength_meter(ui, &self.create.passphrase);
+                            confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                             ui.add_space(6.0);
                             if ui
                                 .add_sized(
@@ -4258,6 +4938,7 @@ impl LuksboxApp {
                             .password(true);
                         ui.add_sized([form_width(ui), CONTROL_H], te);
                         strength_meter(ui, &self.create.passphrase);
+                        confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                         if self.create.use_deniable {
                             ui.add_space(6.0);
                             ui.label(
@@ -4361,6 +5042,7 @@ impl LuksboxApp {
                         let te = egui::TextEdit::singleline(&mut *self.create.passphrase).password(true);
                         ui.add_sized([form_width(ui), CONTROL_H], te);
                         strength_meter(ui, &self.create.passphrase);
+                        confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                         if self.create.use_deniable {
                             ui.add_space(6.0);
                             ui.label(
@@ -4456,6 +5138,7 @@ impl LuksboxApp {
                                 .password(true);
                             ui.add_sized([form_width(ui), CONTROL_H], te);
                             strength_meter(ui, &self.create.passphrase);
+                            confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                             ui.add_space(6.0);
                             if ui
                                 .add_sized(
@@ -4500,6 +5183,7 @@ impl LuksboxApp {
                                     .password(true);
                                 ui.add_sized([form_width(ui), CONTROL_H], te);
                                 strength_meter(ui, &self.create.passphrase);
+                                confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                                 ui.add_space(6.0);
                                 if ui
                                     .add_sized([form_width(ui), CONTROL_H], ghost_button("Generate strong passphrase..."))
@@ -4533,6 +5217,7 @@ impl LuksboxApp {
                                 .password(true);
                             ui.add_sized([form_width(ui), CONTROL_H], te);
                             strength_meter(ui, &self.create.passphrase);
+                            confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                             ui.add_space(6.0);
                             if ui
                                 .add_sized(
@@ -4568,6 +5253,7 @@ impl LuksboxApp {
                                     .password(true);
                                 ui.add_sized([form_width(ui), CONTROL_H], te);
                                 strength_meter(ui, &self.create.passphrase);
+                                confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                                 ui.add_space(6.0);
                                 if ui
                                     .add_sized(
@@ -4608,6 +5294,7 @@ impl LuksboxApp {
                                 .password(true);
                             ui.add_sized([form_width(ui), CONTROL_H], te);
                             strength_meter(ui, &self.create.passphrase);
+                            confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                             ui.add_space(6.0);
                             if ui
                                 .add_sized(
@@ -4648,6 +5335,7 @@ impl LuksboxApp {
                                     .password(true);
                                 ui.add_sized([form_width(ui), CONTROL_H], te);
                                 strength_meter(ui, &self.create.passphrase);
+                                confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                                 ui.add_space(6.0);
                                 if ui
                                     .add_sized(
@@ -4697,6 +5385,7 @@ impl LuksboxApp {
                                 .password(true);
                             ui.add_sized([form_width(ui), CONTROL_H], te);
                             strength_meter(ui, &self.create.passphrase);
+                            confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                             ui.add_space(6.0);
                             if ui
                                 .add_sized(
@@ -4732,6 +5421,7 @@ impl LuksboxApp {
                                     .password(true);
                                 ui.add_sized([form_width(ui), CONTROL_H], te);
                                 strength_meter(ui, &self.create.passphrase);
+                                confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                                 ui.add_space(6.0);
                                 if ui
                                     .add_sized([form_width(ui), CONTROL_H], ghost_button("Generate strong passphrase..."))
@@ -4832,6 +5522,7 @@ impl LuksboxApp {
                                 .password(true);
                             ui.add_sized([form_width(ui), CONTROL_H], te);
                             strength_meter(ui, &self.create.passphrase);
+                            confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                             ui.add_space(6.0);
                             if ui
                                 .add_sized(
@@ -4875,6 +5566,7 @@ impl LuksboxApp {
                                 .password(true);
                             ui.add_sized([form_width(ui), CONTROL_H], te);
                             strength_meter(ui, &self.create.passphrase);
+                            confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                             ui.add_space(6.0);
                             if ui
                                 .add_sized(
@@ -5006,6 +5698,7 @@ impl LuksboxApp {
                                 .password(true);
                             ui.add_sized([form_width(ui), CONTROL_H], te);
                             strength_meter(ui, &self.create.passphrase);
+                            confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                             ui.add_space(6.0);
                             if ui
                                 .add_sized(
@@ -5051,6 +5744,7 @@ impl LuksboxApp {
                             .password(true);
                         ui.add_sized([form_width(ui), CONTROL_H], te);
                         strength_meter(ui, &self.create.passphrase);
+                        confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                         ui.add_space(6.0);
                         if ui
                             .add_sized(
@@ -5150,6 +5844,7 @@ impl LuksboxApp {
                             .password(true);
                         ui.add_sized([form_width(ui), CONTROL_H], te);
                         strength_meter(ui, &self.create.passphrase);
+                        confirm_field(ui, &mut self.create.passphrase_confirm, &self.create.passphrase);
                         ui.add_space(6.0);
                         if ui
                             .add_sized(
@@ -5306,75 +6001,81 @@ impl LuksboxApp {
                 });
             }
 
-            section(ui, "Vault size", |ui| {
-                ui.label(
-                    RichText::new(
-                        "Maximum size of the vault file. Unlimited (the default): it grows \
-                         as you add files. With a limit, writes that would grow it further \
-                         fail with \"no space left\", while free space inside the vault is \
-                         still reused. Change it any time from Vault size once the vault \
-                         is open.",
-                    )
-                    .color(theme::DIM)
-                    .size(12.0),
-                );
-                ui.add_space(6.0);
-                if self.create.use_v3_format {
-                    let dir = PathBuf::from(self.create.path.trim());
-                    let free = self.cached_free_space(&dir);
-                    let min = new_vault_min_size();
-                    let max = free.unwrap_or(0);
-                    size_limit_editor(ui, "create-max-size", &mut self.create.max_size, min, max, free);
-                    if let Some(f) = free {
+            if !bundle {
+                section(ui, "Vault size", |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Maximum size of the vault file. Unlimited (the default): it grows \
+                             as you add files. With a limit, writes that would grow it further \
+                             fail with \"no space left\", while free space inside the vault is \
+                             still reused. Change it any time from Vault size once the vault \
+                             is open.",
+                        )
+                        .color(theme::DIM)
+                        .size(12.0),
+                    );
+                    ui.add_space(6.0);
+                    if self.create.use_v3_format {
+                        let dir = PathBuf::from(self.create.path.trim());
+                        let free = self.cached_free_space(&dir);
+                        let region = self.create.metadata_mib << 20;
+                        let min = new_vault_min_size(region);
+                        let max = free.unwrap_or(0);
+                        size_limit_editor(ui, "create-max-size", &mut self.create.max_size, min, max, free);
+                        if let Some(f) = free {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Disk free: {}. A {} backup copy of the metadata \
+                                     (vault.lbx.meta-bak) is kept next to the vault.",
+                                    format_size(f),
+                                    format_size(region)
+                                ))
+                                .color(theme::FAINT)
+                                .size(12.0),
+                            );
+                        }
+                    } else {
                         ui.label(
-                            RichText::new(format!(
-                                "Disk free: {}. A {} backup copy of the metadata \
-                                 (vault.lbx.meta-bak) is kept next to the vault.",
-                                format_size(f),
-                                format_size(luksbox_format::DEFAULT_METADATA_REGION_SIZE)
-                            ))
-                            .color(theme::FAINT)
-                            .size(12.0),
+                            RichText::new("Needs the v0.2.1 format (On-disk format, below).")
+                                .color(theme::FAINT)
+                                .size(12.0),
                         );
                     }
-                } else {
-                    ui.label(
-                        RichText::new("Needs the v0.2.1 format (On-disk format, below).")
-                            .color(theme::FAINT)
-                            .size(12.0),
-                    );
-                }
-            });
+                });
+            }
 
             section(ui, "Hardening", |ui| {
-                ui.checkbox(
-                    &mut self.create.use_anchor,
-                    "Rollback-detection anchor, small 48-byte sidecar. Keep it on separate trusted storage (USB stick) for it to actually defend against rollback.",
-                );
-                if self.create.use_anchor {
-                    ui.add_sized(
-                        [form_width(ui), CONTROL_H],
-                        egui::TextEdit::singleline(&mut self.create.anchor_path)
-                            .hint_text(path_hints::usb("secret.anchor")),
+                // A bundle detects rollback itself, on every device.
+                if !bundle {
+                    ui.checkbox(
+                        &mut self.create.use_anchor,
+                        "Rollback-detection anchor, small 48-byte sidecar. Keep it on separate trusted storage (USB stick) for it to actually defend against rollback.",
                     );
-                    ui.add_space(4.0);
-                    // Async picker (start_save_picker spawns a worker
-                    // thread), synchronous rfd::FileDialog blocks the
-                    // egui main thread and the previous in-row hit-rect
-                    // was being collapsed, so the button looked
-                    // dead-clicked.
-                    if ui
-                        .add_sized(
+                    if self.create.use_anchor {
+                        ui.add_sized(
                             [form_width(ui), CONTROL_H],
-                            ghost_button("Browse for anchor save location..."),
-                        )
-                        .clicked()
-                    {
-                        self.start_save_picker(
-                            "Anchor sidecar",
-                            "secret.anchor",
-                            PickerTarget::CreateAnchor,
+                            egui::TextEdit::singleline(&mut self.create.anchor_path)
+                                .hint_text(path_hints::usb("secret.anchor")),
                         );
+                        ui.add_space(4.0);
+                        // Async picker (start_save_picker spawns a worker
+                        // thread), synchronous rfd::FileDialog blocks the
+                        // egui main thread and the previous in-row hit-rect
+                        // was being collapsed, so the button looked
+                        // dead-clicked.
+                        if ui
+                            .add_sized(
+                                [form_width(ui), CONTROL_H],
+                                ghost_button("Browse for anchor save location..."),
+                            )
+                            .clicked()
+                        {
+                            self.start_save_picker(
+                                "Anchor sidecar",
+                                "secret.anchor",
+                                PickerTarget::CreateAnchor,
+                            );
+                        }
                     }
                 }
 
@@ -5387,66 +6088,102 @@ impl LuksboxApp {
                             ui.checkbox(&mut self.create.hide_sizes, "Hide exact sizes (encrypts size in chunk-0 plaintext; implies padding)");
                         },
                     );
-                    ui.collapsing(
-                        RichText::new("On-disk format (advanced)").color(theme::DIM).size(12.0),
-                        |ui| {
-                            ui.checkbox(
-                                &mut self.create.use_v3_format,
-                                "Use v0.2.1 format (default; LBM5 + LUKSBOX2 header + crash-safety mirrors)",
-                            );
-                            // R15-D1: header format v3 (default) needs the
-                            // v0.2.1 envelope; shown off and disabled with the
-                            // legacy format, the stored choice is kept.
-                            const HEADER_V3_LABEL: &str =
-                                "Header format v3 (default; rollback-detectable keyslot table)";
-                            if self.create.use_v3_format {
-                                ui.checkbox(&mut self.create.header_v3, HEADER_V3_LABEL)
-                                    .on_hover_text(
-                                        "Every keyslot change (enroll, revoke, update, rotate) \
-                                         bumps a header generation that the anchor records, so \
-                                         restoring an older header (for example a backup taken \
-                                         before a revoke, which would bring the revoked \
-                                         credential back) is detected at open. Pair it with an \
-                                         anchor on separate storage. Needs LUKSbox 0.6.0+ to \
-                                         open; untick only if LUKSbox 0.2.1-0.5.x must still \
-                                         open this vault.",
-                                    );
-                            } else {
-                                let mut off = false;
-                                ui.add_enabled(false, egui::Checkbox::new(&mut off, HEADER_V3_LABEL))
-                                    .on_disabled_hover_text(
-                                        "Header format v3 needs the v0.2.1 format; the legacy \
-                                         format keeps the v2 header for old LUKSbox versions.",
-                                    );
-                            }
-                            if !self.create.use_v3_format {
-                                ui.label(
-                                    RichText::new(
-                                        "v2 (legacy): inline chunk lists, no sidecar mirrors, \
-                                         ~10 GiB practical per-vault ceiling. Readable by pre-v0.3 \
-                                         LUKSbox binaries. NOT crash-safe: a force-quit mid-write \
-                                         can leave the vault permanently unopenable. Choice is \
-                                         permanent; auto-upgrades to v0.2.1 on first flush unless \
-                                         LUKSBOX_FORMAT_V2=1 is set in the environment.",
-                                    )
-                                    .color(theme::DIM)
-                                    .size(11.0),
+                    // A bundle always uses the current format.
+                    if !bundle {
+                        ui.collapsing(
+                            RichText::new("On-disk format (advanced)").color(theme::DIM).size(12.0),
+                            |ui| {
+                                ui.checkbox(
+                                    &mut self.create.use_v3_format,
+                                    "Use v0.2.1 format (default; LBM5 + LUKSBOX2 header + crash-safety mirrors)",
                                 );
-                            } else {
-                                ui.label(
-                                    RichText::new(
-                                        "v0.2.1 format: 64 MiB metadata cap, lower spill threshold, \
-                                         and sidecar mirrors at <vault>.lbx.{header,meta}-bak that \
-                                         enable crash-safety recovery (the v0.2.0 'vault won't reopen \
-                                         after force-quit' class is fixed). Requires LUKSbox v0.2.1+ \
-                                         to open. Choice is permanent.",
-                                    )
-                                    .color(theme::DIM)
-                                    .size(11.0),
+                                // R15-D1: header format v3 (default) needs the
+                                // v0.2.1 envelope; shown off and disabled with the
+                                // legacy format, the stored choice is kept.
+                                const HEADER_V3_LABEL: &str =
+                                    "Header format v3 (default; rollback-detectable keyslot table)";
+                                if self.create.use_v3_format {
+                                    ui.checkbox(&mut self.create.header_v3, HEADER_V3_LABEL)
+                                        .on_hover_text(
+                                            "Every keyslot change (enroll, revoke, update, rotate) \
+                                             bumps a header generation that the anchor records, so \
+                                             restoring an older header (for example a backup taken \
+                                             before a revoke, which would bring the revoked \
+                                             credential back) is detected at open. Pair it with an \
+                                             anchor on separate storage. Needs LUKSbox 0.6.0+ to \
+                                             open; untick only if LUKSbox 0.2.1-0.5.x must still \
+                                             open this vault.",
+                                        );
+                                } else {
+                                    let mut off = false;
+                                    ui.add_enabled(false, egui::Checkbox::new(&mut off, HEADER_V3_LABEL))
+                                        .on_disabled_hover_text(
+                                            "Header format v3 needs the v0.2.1 format; the legacy \
+                                             format keeps the v2 header for old LUKSbox versions.",
+                                        );
+                                }
+                                // Same choice as `luksbox create --metadata-size`.
+                                ui.horizontal(|ui| {
+                                    ui.label("File list (metadata) region:");
+                                    egui::ComboBox::from_id_salt("metadata-region-size")
+                                        .selected_text(format!("{} MiB", self.create.metadata_mib))
+                                        .show_ui(ui, |ui| {
+                                            for (mib, what) in [
+                                                (64, "64 MiB (default): about 45 000 files of 1 MB"),
+                                                (16, "16 MiB: about 11 000 files of 1 MB"),
+                                                (4, "4 MiB: about 2 800 files of 1 MB"),
+                                                (1, "1 MiB: about 700 files of 1 MB"),
+                                            ] {
+                                                ui.selectable_value(
+                                                    &mut self.create.metadata_mib,
+                                                    mib,
+                                                    what,
+                                                );
+                                            }
+                                        });
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Every save rewrites this region in full, twice (the vault \
+                                     and its .meta-bak mirror), with fresh random padding so two \
+                                     copies of the vault never reveal how many files it holds. \
+                                     A smaller region makes every save faster on a USB stick or \
+                                     SD card, and caps how many files the vault can hold. What a \
+                                     file takes depends on its size: about 1.5 KB for a 1 MB file \
+                                     (files up to 1 MiB keep their chunk list here), about 150 \
+                                     bytes for a larger one, about 40 bytes for a tiny one. So \
+                                     64 MiB holds about 45 000 files of 1 MB, far more of large or \
+                                     tiny files. Vault size shows how full it is.",
                                 );
-                            }
-                        },
-                    );
+                                if !self.create.use_v3_format {
+                                    ui.label(
+                                        RichText::new(
+                                            "v2 (legacy): inline chunk lists, no sidecar mirrors, \
+                                             ~10 GiB practical per-vault ceiling. Readable by pre-v0.3 \
+                                             LUKSbox binaries. NOT crash-safe: a force-quit mid-write \
+                                             can leave the vault permanently unopenable. Choice is \
+                                             permanent; auto-upgrades to v0.2.1 on first flush unless \
+                                             LUKSBOX_FORMAT_V2=1 is set in the environment.",
+                                        )
+                                        .color(theme::DIM)
+                                        .size(11.0),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "v0.2.1 format: 64 MiB metadata cap, lower spill threshold, \
+                                             and sidecar mirrors at <vault>.lbx.{header,meta}-bak that \
+                                             enable crash-safety recovery (the v0.2.0 'vault won't reopen \
+                                             after force-quit' class is fixed). Requires LUKSbox v0.2.1+ \
+                                             to open. Choice is permanent.",
+                                        )
+                                        .color(theme::DIM)
+                                        .size(11.0),
+                                    );
+                                }
+                            },
+                        );
+                    }
                 }
             });
 
@@ -5459,8 +6196,39 @@ impl LuksboxApp {
 
     fn submit_create(&mut self) {
         if self.create.path.trim().is_empty() {
-            self.toast_err("vault path is required");
+            self.toast_err(if self.create.as_bundle {
+                "bundle folder is required"
+            } else {
+                "vault path is required"
+            });
             return;
+        }
+        // The staging folder of an earlier attempt that stopped before
+        // starting the create.
+        self.discard_bundle_staging();
+        if self.create.as_bundle {
+            // The form hides these for a bundle; make sure no value set
+            // before switching type slips through.
+            self.create.use_detached = false;
+            self.create.use_anchor = false;
+            self.create.use_deniable = false;
+            self.create.use_v3_format = true;
+            self.create.header_v3 = true;
+            self.create.max_size = SizeLimitInput::new(0);
+            let dest = PathBuf::from(self.create.path.trim());
+            if std::fs::symlink_metadata(&dest).is_ok() {
+                self.toast_err(format!(
+                    "{} already exists: pick a new folder name",
+                    dest.display()
+                ));
+                return;
+            }
+            if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty())
+                && !parent.is_dir()
+            {
+                self.toast_err(format!("{} is not a folder", parent.display()));
+                return;
+            }
         }
         if self.create.use_v3_format
             && let Some(e) = &self.create.max_size.error
@@ -5522,6 +6290,10 @@ impl LuksboxApp {
             ) && !tpm_only
                 && !sep_only
                 && !three_factor_no_passphrase);
+        if needs_passphrase && *self.create.passphrase != *self.create.passphrase_confirm {
+            self.toast_err("the two passphrases do not match");
+            return;
+        }
         if needs_passphrase
             && self.create.passphrase.is_empty()
             && self.empty_passphrase_confirm.is_none()
@@ -5572,8 +6344,50 @@ impl LuksboxApp {
         // (`enable_backup_passphrase`). Empty = user didn't opt in,
         // not user-forgot-to-fill.
         self.empty_passphrase_confirm = None;
+        // A sync bundle is built as a vault file in a private staging
+        // folder, then converted (`finish_bundle_create`).
+        let vault_path = if self.create.as_bundle {
+            let dest = PathBuf::from(self.create.path.trim());
+            let staging = match crate::sync_gui::new_staging_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    self.toast_err(format!("could not create a staging folder: {e}"));
+                    return;
+                }
+            };
+            let stem = dest
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "vault".into());
+            let path = staging.join(format!("{stem}.lbx"));
+            self.creating_bundle = Some(BundleCreate { dest, staging });
+            path
+        } else {
+            PathBuf::from(self.create.path.trim())
+        };
+        // Checked before the literal below moves the passphrase and the
+        // PIN out of the form: a failed check used to clear what the user
+        // had typed.
+        if self.create.use_anchor && self.create.anchor_path.trim().is_empty() {
+            self.toast_err("anchor path required");
+            return;
+        }
+        if matches!(
+            self.create.kind,
+            CreateKind::HybridPq
+                | CreateKind::HybridPqFido2
+                | CreateKind::HybridPq1024
+                | CreateKind::HybridPq1024Fido2
+        ) && self.create.hybrid_kyber_path.trim().is_empty()
+        {
+            self.toast_err("hybrid mode requires a path for the .kyber seed file");
+            return;
+        }
+        // `None` keeps the library default (64 MiB).
+        let metadata_size =
+            (self.create.metadata_mib != 64).then_some(self.create.metadata_mib << 20);
         let opts = ops::CreateOpts {
-            path: PathBuf::from(self.create.path.trim()),
+            path: vault_path,
             header_path: if self.create.use_detached && !self.create.header_path.trim().is_empty() {
                 Some(PathBuf::from(self.create.header_path.trim()))
             } else if self.create.use_detached {
@@ -5601,6 +6415,7 @@ impl LuksboxApp {
             // shared secret. FIDO2-direct uses `backup_passphrase`
             // separately because it has no primary passphrase factor.
             passphrase: if needs_passphrase {
+                self.create.passphrase_confirm = Zeroizing::default();
                 Some(std::mem::take(&mut self.create.passphrase))
             } else {
                 None
@@ -5743,6 +6558,10 @@ impl LuksboxApp {
             let header_v3 = opts.header_v3;
             let max_size = opts.max_size;
             let rx = ops::spawn(move || {
+                // Thread-local: set on the worker that creates the vault.
+                let _md = luksbox_format::metadata::set_create_metadata_region_size_override(
+                    metadata_size,
+                );
                 ops::create_vault_tpm2_only(opts, pin_opt)
                     .and_then(|o| ops::apply_header_v3(o, header_v3))
                     .and_then(|o| ops::apply_max_size(o, max_size))
@@ -5848,6 +6667,10 @@ impl LuksboxApp {
             let header_v3 = opts.header_v3;
             let max_size = opts.max_size;
             let rx = ops::spawn(move || {
+                // Thread-local: set on the worker that creates the vault.
+                let _md = luksbox_format::metadata::set_create_metadata_region_size_override(
+                    metadata_size,
+                );
                 ops::create_vault_with_tpm_bootstrap(opts, kind)
                     .and_then(|o| ops::apply_header_v3(o, header_v3))
                     .and_then(|o| ops::apply_max_size(o, max_size))
@@ -5876,6 +6699,10 @@ impl LuksboxApp {
             let header_v3 = opts.header_v3;
             let max_size = opts.max_size;
             let rx = ops::spawn(move || {
+                // Thread-local: set on the worker that creates the vault.
+                let _md = luksbox_format::metadata::set_create_metadata_region_size_override(
+                    metadata_size,
+                );
                 ops::create_vault_sep_only(opts, biometric)
                     .and_then(|o| ops::apply_header_v3(o, header_v3))
                     .and_then(|o| ops::apply_max_size(o, max_size))
@@ -5986,6 +6813,10 @@ impl LuksboxApp {
             let header_v3 = opts.header_v3;
             let max_size = opts.max_size;
             let rx = ops::spawn(move || {
+                // Thread-local: set on the worker that creates the vault.
+                let _md = luksbox_format::metadata::set_create_metadata_region_size_override(
+                    metadata_size,
+                );
                 ops::create_vault_with_sep_bootstrap(opts, kind)
                     .and_then(|o| ops::apply_header_v3(o, header_v3))
                     .and_then(|o| ops::apply_max_size(o, max_size))
@@ -6002,6 +6833,9 @@ impl LuksboxApp {
 
         let max_size = opts.max_size;
         let rx = ops::spawn(move || {
+            // Thread-local: set on the worker that creates the vault.
+            let _md =
+                luksbox_format::metadata::set_create_metadata_region_size_override(metadata_size);
             ops::create_vault(opts)
                 .and_then(|o| ops::apply_header_v3(o, header_v3))
                 .and_then(|o| ops::apply_max_size(o, max_size))
@@ -6099,6 +6933,8 @@ impl LuksboxApp {
         match prompt.action {
             PathPromptAction::MountAt => self.mount_at(path),
             PathPromptAction::AddFile => self.add_file_from(path),
+            PathPromptAction::AddFolder => self.import_paths(vec![path]),
+            PathPromptAction::MakeBundleIn => self.make_sync_bundle_in(path),
             PathPromptAction::ExtractDirInto(name) => self.get_dir_into(&name, path),
             PathPromptAction::SaveFileAs(name) => self.get_file_to(&name, path),
         }
@@ -6220,8 +7056,9 @@ impl LuksboxApp {
         self.unlock.deniable_slots = None;
         let vault = PathBuf::from(&key.0);
         let header = (!key.1.is_empty()).then(|| PathBuf::from(&key.1));
-        self.unlock.slot_inspection = (!key.0.is_empty() && vault.is_file())
-            .then(|| ops::inspect_slots(&vault, header.as_deref()));
+        self.unlock.slot_inspection = (!key.0.is_empty()
+            && (vault.is_file() || crate::sync_gui::is_bundle(&vault)))
+        .then(|| ops::inspect_slots(&vault, header.as_deref()));
         self.unlock.inspected_for = Some(key);
         if !self.unlock.use_deniable
             && let Some(Ok(slots)) = &self.unlock.slot_inspection
@@ -6274,9 +7111,7 @@ impl LuksboxApp {
             let (field_w, browse_w) = trailing_button_row_widths(ui, FORM_FIELD_MAX_W, 90.0);
             ui.add_sized(
                 [field_w, CONTROL_H],
-                egui::TextEdit::singleline(&mut self.unlock.path)
-                    .hint_text("path to .lbx (or any vault file)")
-                    .font(egui::TextStyle::Monospace),
+                path_edit(&mut self.unlock.path, "path to .lbx (or any vault file)"),
             );
             if ui
                 .add_sized([browse_w, CONTROL_H], ghost_button("Browse..."))
@@ -6288,7 +7123,7 @@ impl LuksboxApp {
                 // listing is the only behavior that matches user
                 // expectation across Windows, macOS, and Linux.
                 && let Some(p) = self.dialog_path(file_dialog::pick_file(
-                    rfd::FileDialog::new().set_title("Open LUKSbox vault"),
+                    file_dialog::Dialog::new().set_title("Open LUKSbox vault"),
                 ))
             {
                 self.unlock.path = p.display().to_string();
@@ -6307,6 +7142,7 @@ impl LuksboxApp {
         }
 
         ScrollArea::vertical()
+            .id_salt(("page", self.page_visit))
             .auto_shrink([false; 2])
             .show(ui, |ui| {
                 let total_w = ui.available_width();
@@ -6466,7 +7302,7 @@ impl LuksboxApp {
         };
         let frame = Frame::new()
             .fill(theme::PANEL2)
-            .stroke(Stroke::new(1.0, theme::ACCENT.linear_multiply(0.4)))
+            .stroke(Stroke::new(1.0_f32, theme::ACCENT.linear_multiply(0.4)))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(18);
         frame.show(ui, |ui| {
@@ -6555,7 +7391,7 @@ impl LuksboxApp {
                             .add_sized([browse_w, CONTROL_H], ghost_button("Browse..."))
                             .clicked()
                             && let Some(p) = self.dialog_path(file_dialog::pick_file(
-                                rfd::FileDialog::new().set_title("Header sidecar"),
+                                file_dialog::Dialog::new().set_title("Header sidecar"),
                             ))
                         {
                             self.unlock.header_path = p.display().to_string();
@@ -6581,7 +7417,7 @@ impl LuksboxApp {
                         .add_sized([browse_w, CONTROL_H], ghost_button("Browse..."))
                         .clicked()
                         && let Some(p) = self.dialog_path(file_dialog::pick_file(
-                            rfd::FileDialog::new().set_title("Anchor sidecar"),
+                            file_dialog::Dialog::new().set_title("Anchor sidecar"),
                         ))
                     {
                         self.unlock.anchor_path = p.display().to_string();
@@ -7579,102 +8415,181 @@ impl LuksboxApp {
             .map(|v| v.cipher_label.clone())
             .unwrap_or_default();
 
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new(title).size(22.0).strong());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&self.cwd).monospace().color(theme::DIM));
-                    ui.label(
-                        RichText::new(format!("* {}", cipher))
-                            .small()
-                            .color(theme::FAINT),
-                    );
-                });
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(ghost_button("Lock")).clicked() {
+        // Header: the vault's name with Lock on its right, then where we
+        // are and what the vault is, then the actions in a row that wraps,
+        // so nothing overlaps when the window is narrow.
+        let mut lock = false;
+        egui::containers::Sides::new()
+            .shrink_left()
+            .truncate()
+            .spacing(16.0)
+            .height(32.0)
+            .show(
+                ui,
+                |ui| {
+                    ui.label(RichText::new(&title).size(22.0).strong())
+                        .on_hover_text(&title);
+                },
+                |ui| {
                     // Explicit user action; no confirm modal needed
                     // (the click IS the confirmation).
-                    self.execute_navigate(NavigateAction::GoWelcome);
-                }
-                let mount_tooltip = if cfg!(target_os = "windows") {
-                    "Mount the vault as a Windows drive (auto-picks the next free \
-                     letter from Z down). Requires WinFsp installed; use the \
-                     drive in Explorer like any other volume. Click Unmount or \
-                     close LUKSbox to release."
-                } else {
-                    "Mount the vault as a virtual filesystem at a directory you \
-                     pick (must exist and be empty). Files you copy in are \
-                     encrypted on the fly. Requires FUSE-T (macOS, kext-free, \
-                     `brew install --cask fuse-t`) or macFUSE (macOS, kext-based, \
-                     approve on first install) or libfuse3 (Linux)."
-                };
-                if ui
-                    .add(ghost_button("Mount as volume..."))
-                    .on_hover_text(mount_tooltip)
-                    .clicked()
-                {
-                    self.start_mount_picker(false);
-                }
-                // Eager-flush toggle: matches the CLI `--sync` flag.
-                // Default OFF (v0.2.2 fast deferred-flush behavior).
-                // Tick before clicking Mount as volume to restore
-                // pre-v0.2.2 per-op crash durability for the next
-                // mount session.
-                ui.checkbox(&mut self.mount_sync_mode, "Eager flush (--sync)")
+                    lock = ui.add(ghost_button("Lock")).clicked();
+                },
+            );
+        if lock {
+            self.execute_navigate(NavigateAction::GoWelcome);
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            ui.label(RichText::new(&self.cwd).monospace().color(theme::DIM));
+            ui.label(RichText::new(&cipher).small().color(theme::FAINT));
+            if let Some(sync) = crate::sync_gui::status_line() {
+                ui.label(RichText::new(sync).small().color(theme::FAINT));
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(ghost_button("+ Folder")).clicked() {
+                self.mkdir_input = Some(String::new());
+            }
+            if ui
+                .add(ghost_button("+ Add files..."))
+                .on_hover_text("One file, or several selected together in the dialog.")
+                .clicked()
+            {
+                self.add_file_picker();
+            }
+            if ui
+                .add(ghost_button("+ Add folder..."))
+                .on_hover_text(
+                    "Import a folder with everything in it (several files: + Add files..., \
+                     or drag them onto the list).",
+                )
+                .clicked()
+            {
+                self.add_folder_picker();
+            }
+            if ui.add(ghost_button("Keyslots")).clicked() {
+                self.view = View::Keyslots;
+            }
+            if self
+                .vault
+                .as_ref()
+                .is_some_and(|v| crate::sync_gui::is_bundle(&v.vault_path))
+                && ui
+                    .add(ghost_button("Versions"))
                     .on_hover_text(
-                        "Restore pre-v0.2.2 durability: every metadata-changing op \
-                     (create / unlink / rmdir / rename / chmod / close) drives \
-                     an immediate flush, guaranteeing the change is on disk \
-                     before the syscall returns. Default is OFF (deferred \
-                     flush via a 30-second timer, matches ext4 / btrfs \
-                     commit-interval semantics). Eager flush makes vaults \
-                     with thousands of files unusably slow -- tick this only \
-                     for small vaults or workflows where you need every op \
-                     to be crash-durable on return.",
-                    );
-                // Private mount button: macOS-only because that's the
-                // platform where the FUSE-T NFS-loopback model exposes
-                // the mountpoint name (under /Volumes) to every local
-                // user. Mounting under ~/Library/LUKSbox/Mounts/<name>
-                // hides the path itself (~/Library is mode 0700).
-                // Linux libfuse3 / Windows WinFsp don't have this
-                // exposure so no equivalent button is shown there.
-                #[cfg(target_os = "macos")]
-                if luksbox_mount::FUSE_BACKEND == "fuse-t"
-                    && ui
-                        .add(ghost_button("Mount privately"))
-                        .on_hover_text(
-                            "Mount inside your home Library folder so other users on this \
-                             Mac cannot see the mountpoint name in /Volumes. Path is \
-                             ~/Library/LUKSbox/Mounts/<vault-name>. The mount will NOT \
-                             appear in Finder's Locations sidebar; open it via the \
-                             \"Open mountpoint\" button below, or Finder > Go > Go to Folder.",
-                        )
-                        .clicked()
-                {
-                    self.start_mount_picker(true);
-                }
-                if ui
-                    .add(ghost_button("Vault size"))
-                    .on_hover_text(
-                        "How much disk space the vault uses, its maximum size, and giving \
-                         back the free space at the end of the vault file",
+                        "Earlier versions of this sync bundle: browse them and copy a \
+                         file or folder back",
                     )
                     .clicked()
-                {
-                    self.open_size_dialog();
-                }
-                if ui.add(ghost_button("Keyslots")).clicked() {
-                    self.view = View::Keyslots;
-                }
-                if ui.add(ghost_button("+ Add file...")).clicked() {
-                    self.add_file_picker();
-                }
-                if ui.add(ghost_button("+ Folder")).clicked() {
-                    self.mkdir_input = Some(String::new());
-                }
+            {
+                self.open_versions();
+            }
+            if ui
+                .add(ghost_button("Vault size"))
+                .on_hover_text(
+                    "How much disk space the vault uses, its maximum size, and giving \
+                     back the free space at the end of the vault file",
+                )
+                .clicked()
+            {
+                self.open_size_dialog();
+            }
+            // Private mount button: macOS-only because that's the
+            // platform where the FUSE-T NFS-loopback model exposes
+            // the mountpoint name (under /Volumes) to every local
+            // user. Mounting under ~/Library/LUKSbox/Mounts/<name>
+            // hides the path itself (~/Library is mode 0700).
+            // Linux libfuse3 / Windows WinFsp don't have this
+            // exposure so no equivalent button is shown there.
+            #[cfg(target_os = "macos")]
+            if luksbox_mount::FUSE_BACKEND == "fuse-t"
+                && ui
+                    .add(ghost_button("Mount privately"))
+                    .on_hover_text(
+                        "Mount inside your home Library folder so other users on this \
+                         Mac cannot see the mountpoint name in /Volumes. Path is \
+                         ~/Library/LUKSbox/Mounts/<vault-name>. The mount will NOT \
+                         appear in Finder's Locations sidebar; open it via the \
+                         \"Open mountpoint\" button below, or Finder > Go > Go to Folder.",
+                    )
+                    .clicked()
+            {
+                self.start_mount_picker(true);
+            }
+            // Eager-flush toggle: matches the CLI `--sync` flag.
+            // Default OFF (v0.2.2 fast deferred-flush behavior).
+            // Tick before clicking Mount as volume to restore
+            // pre-v0.2.2 per-op crash durability for the next
+            // mount session.
+            ui.checkbox(&mut self.mount_sync_mode, "Eager flush (--sync)")
+                .on_hover_text(
+                    "Restore pre-v0.2.2 durability: every metadata-changing op \
+                 (create / unlink / rmdir / rename / chmod / close) drives \
+                 an immediate flush, guaranteeing the change is on disk \
+                 before the syscall returns. Default is OFF (deferred \
+                 flush via a 30-second timer, matches ext4 / btrfs \
+                 commit-interval semantics). Eager flush makes vaults \
+                 with thousands of files unusably slow -- tick this only \
+                 for small vaults or workflows where you need every op \
+                 to be crash-durable on return.",
+                );
+            if luksbox_mount::FUSE_BACKEND == "fuse-t" {
+                ui.checkbox(
+                    &mut self.mount_no_apple_double,
+                    "No ._ files (--no-apple-double)",
+                )
+                .on_hover_text(
+                    "Stop macOS from writing ._* files next to files that have \
+                     extended attributes. Needs FUSE-T 1.2.9 or later. Copying \
+                     such a file (any download, for example) into the vault with \
+                     cp or ditto then fails, and cp leaves an empty file. Default \
+                     is OFF.",
+                );
+            }
+            let mount_tooltip = if cfg!(target_os = "windows") {
+                "Mount the vault as a Windows drive (auto-picks the next free \
+                 letter from Z down). Requires WinFsp installed; use the \
+                 drive in Explorer like any other volume. Click Unmount or \
+                 close LUKSbox to release."
+            } else {
+                "Mount the vault as a virtual filesystem at a directory you \
+                 pick (must exist and be empty). Files you copy in are \
+                 encrypted on the fly. Requires FUSE-T (macOS, kext-free, \
+                 `brew install --cask fuse-t`) or macFUSE (macOS, kext-based, \
+                 approve on first install) or libfuse3 (Linux)."
+            };
+            // A build without a mount backend refuses the mount only after
+            // the vault was handed over, which closed it: say so up front.
+            let can_mount = luksbox_mount::FUSE_BACKEND != "none";
+            if ui
+                .add_enabled(can_mount, ghost_button("Mount as volume..."))
+                .on_hover_text(mount_tooltip)
+                .on_disabled_hover_text(
+                    "This build of LUKSbox has no mount support (no FUSE / WinFsp backend).",
+                )
+                .clicked()
+            {
+                self.start_mount_picker(false);
+            }
+            let convertible = self.vault.as_ref().is_some_and(|v| {
+                !v.vfs.container().is_external() && !v.vfs.container().is_deniable()
             });
+            if convertible
+                && ui
+                    .add(ghost_button("Make sync bundle..."))
+                    .on_hover_text(
+                        "Copy this vault into a sync bundle folder to keep in Dropbox, \
+                         Google Drive, OneDrive, iCloud Drive, Nextcloud or Syncthing: \
+                         only changed parts upload, edits on several devices are \
+                         merged, rollback by the provider is detected. This vault \
+                         file is not changed.",
+                    )
+                    .clicked()
+            {
+                self.make_sync_bundle();
+            }
         });
         ui.add_space(14.0);
 
@@ -7732,7 +8647,9 @@ impl LuksboxApp {
             ui.add_space(8.0);
         }
 
-        let entries = self.listing.clone();
+        // Borrowed for the frame (put back below), not cloned: a folder of
+        // tens of thousands of entries was copied on every repaint.
+        let entries = std::mem::take(&mut self.listing);
         let selected = self.browser_selected.clone();
         let show_empty_hint = entries.is_empty() && self.listing_err.is_none();
         let mut rename = self.rename_target.take();
@@ -7746,10 +8663,36 @@ impl LuksboxApp {
             .inner_margin(0)
             .show(ui, |ui| {
                 ScrollArea::vertical()
+                    .id_salt(("page", self.page_visit, self.cwd.as_str()))
                     .auto_shrink([false; 2])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        for ent in &entries {
+                        // A large folder draws only the rows in view (all
+                        // rows are BROWSER_ROW_H high) and reserves the
+                        // space of the others: laying out every row on
+                        // every frame made the window lag on mouse moves.
+                        let (first, last) = if entries.len() > 200 {
+                            let top = ui.min_rect().top();
+                            let clip = ui.clip_rect();
+                            let first =
+                                ((clip.top() - top) / BROWSER_ROW_H).floor().max(0.0) as usize;
+                            let last = (((clip.bottom() - top) / BROWSER_ROW_H).ceil().max(0.0)
+                                as usize
+                                + 1)
+                            .min(entries.len());
+                            (first.min(last), last)
+                        } else {
+                            (0, entries.len())
+                        };
+                        if first > 0 {
+                            ui.add_space(first as f32 * BROWSER_ROW_H);
+                        }
+                        // A rename in progress on a row out of view stays
+                        // in progress.
+                        rename_row_seen |= rename
+                            .as_ref()
+                            .is_some_and(|rt| entries.iter().any(|e| e.name == rt.old_name));
+                        for ent in &entries[first..last] {
                             let row_rename = rename.as_mut().filter(|rt| rt.old_name == ent.name);
                             rename_row_seen |= row_rename.is_some();
                             let is_selected = selected.as_deref() == Some(ent.name.as_str());
@@ -7763,6 +8706,9 @@ impl LuksboxApp {
                             ) {
                                 rename_done = Some(done);
                             }
+                        }
+                        if last < entries.len() {
+                            ui.add_space((entries.len() - last) as f32 * BROWSER_ROW_H);
                         }
                         // The empty area below the rows: clears the
                         // selection on click, offers the folder-level
@@ -7791,7 +8737,7 @@ impl LuksboxApp {
                                 actions.push(BrowserAction::NewFolder);
                                 ui.close();
                             }
-                            if ui.button("Add file...").clicked() {
+                            if ui.button("Add files...").clicked() {
                                 actions.push(BrowserAction::AddFile);
                                 ui.close();
                             }
@@ -7804,6 +8750,10 @@ impl LuksboxApp {
                         add_scroll_edge_padding(ui);
                     });
             });
+        // Put the listing back unless an action of this frame replaced it.
+        if self.listing.is_empty() {
+            self.listing = entries;
+        }
 
         if os_drag_hover {
             let r = panel.response.rect;
@@ -7859,7 +8809,8 @@ impl LuksboxApp {
             if f2 {
                 actions.push(BrowserAction::Rename(sel.clone()));
             } else if enter
-                && entries
+                && self
+                    .listing
                     .iter()
                     .any(|e| &e.name == sel && e.kind == InodeKind::Directory)
             {
@@ -7883,7 +8834,7 @@ impl LuksboxApp {
                 BrowserAction::Download(name) => self.start_get_file(&name),
                 BrowserAction::DownloadDir(name) => self.start_get_dir(&name),
                 BrowserAction::Rename(name) => self.begin_rename(name),
-                BrowserAction::Delete(name, is_dir) => self.delete_entry(&name, is_dir),
+                BrowserAction::Delete(name, is_dir) => self.pending_delete = Some((name, is_dir)),
                 BrowserAction::Move {
                     from_dir,
                     name,
@@ -7962,11 +8913,11 @@ impl LuksboxApp {
         }
     }
 
-    /// Import local files / folders (dropped onto the browser) into the
-    /// current vault folder on a worker thread.
+    /// Import local files / folders (dropped onto the browser, or a picked
+    /// folder) into the current vault folder on a worker thread.
     fn import_paths(&mut self, paths: Vec<PathBuf>) {
         if self.pending.is_some() || self.vault.is_none() {
-            self.toast_err("busy: wait for the current operation to finish, then drop again");
+            self.toast_err("busy: wait for the current operation to finish, then try again");
             return;
         }
         let Some(v) = self.vault.take() else {
@@ -7983,14 +8934,32 @@ impl LuksboxApp {
         self.pending = Some(Pending::PutPaths { rx, dest });
     }
 
+    /// One file, or several selected in the same dialog (they used to be
+    /// added one dialog at a time, or by drag and drop).
     fn add_file_picker(&mut self) {
-        match file_dialog::pick_file(rfd::FileDialog::new().set_title("Add file to vault")) {
-            Picked::Path(local) => self.add_file_from(local),
-            Picked::Cancelled => {}
-            Picked::Unavailable(reason) => self.open_path_prompt(
+        match file_dialog::pick_files(file_dialog::Dialog::new().set_title("Add files to vault")) {
+            file_dialog::PickedFiles::Paths(mut paths) if paths.len() == 1 => {
+                self.add_file_from(paths.remove(0))
+            }
+            file_dialog::PickedFiles::Paths(paths) => self.import_paths(paths),
+            file_dialog::PickedFiles::Cancelled => {}
+            file_dialog::PickedFiles::Unavailable(reason) => self.open_path_prompt(
                 "Add file to vault: path of the file",
                 reason,
                 PathPromptAction::AddFile,
+            ),
+        }
+    }
+
+    fn add_folder_picker(&mut self) {
+        match file_dialog::pick_folder(file_dialog::Dialog::new().set_title("Add folder to vault"))
+        {
+            Picked::Path(local) => self.import_paths(vec![local]),
+            Picked::Cancelled => {}
+            Picked::Unavailable(reason) => self.open_path_prompt(
+                "Add folder to vault: path of the folder",
+                reason,
+                PathPromptAction::AddFolder,
             ),
         }
     }
@@ -8029,6 +8998,12 @@ impl LuksboxApp {
         // `x:Zone.Identifier` (ADS) could escape the chosen folder. Apply
         // the same guard here. POSIX names are unaffected (the `:` rule
         // is windows-gated inside the helper).
+        if let Some(why) = ops::host_cannot_name(name) {
+            self.toast_err(format!(
+                "cannot extract {name:?} on this system ({why}); rename it in the vault first"
+            ));
+            return;
+        }
         if ops::name_escapes_directory(name) {
             self.toast_err(format!(
                 "refusing to extract {name:?}: the name would escape the chosen destination folder"
@@ -8036,7 +9011,8 @@ impl LuksboxApp {
             return;
         }
         match file_dialog::pick_folder(
-            rfd::FileDialog::new().set_title("Choose destination folder for the recursive extract"),
+            file_dialog::Dialog::new()
+                .set_title("Choose destination folder for the recursive extract"),
         ) {
             Picked::Path(parent_dir) => self.get_dir_into(name, parent_dir),
             Picked::Cancelled => {}
@@ -8051,10 +9027,13 @@ impl LuksboxApp {
     fn get_dir_into(&mut self, name: &str, parent_dir: PathBuf) {
         let inner = join_path(&self.cwd, name);
         let local = parent_dir.join(name);
-        if local.exists() {
+        // A quick answer only: `get_dir_recursive` creates the folder
+        // itself and refuses anything already there (a link planted after
+        // this check included).
+        if local.symlink_metadata().is_ok() {
             self.toast_err(format!(
                 "{} already exists in destination - pick another folder or move it aside first",
-                local.display()
+                ops::display_name(&local.display().to_string())
             ));
             return;
         }
@@ -8062,7 +9041,7 @@ impl LuksboxApp {
             Some(v) => v,
             None => return,
         };
-        let (tx, rx) = std::sync::mpsc::channel::<VaultRet<u64>>();
+        let (tx, rx) = std::sync::mpsc::channel::<VaultRet<ops::Extracted>>();
         std::thread::spawn(move || {
             let mut v = v;
             let r = ops::get_dir_recursive(&mut v.vfs, &inner, &local);
@@ -8091,7 +9070,7 @@ impl LuksboxApp {
         // extensionless files. The portal keeps the pre-filled name
         // verbatim without a filter, and `get_file_to` restores a
         // dropped extension anyway.
-        let mut dialog = rfd::FileDialog::new()
+        let mut dialog = file_dialog::Dialog::new()
             .set_title("Save extracted file as")
             .set_file_name(name);
         if cfg!(any(target_os = "windows", target_os = "macos")) {
@@ -8142,10 +9121,13 @@ impl LuksboxApp {
             Some(v) => v,
             None => return,
         };
-        let (tx, rx) = std::sync::mpsc::channel::<VaultRet<u64>>();
+        let (tx, rx) = std::sync::mpsc::channel::<VaultRet<ops::Extracted>>();
         std::thread::spawn(move || {
             let mut v = v;
-            let r = ops::get_file(&mut v.vfs, &inner, &local);
+            let r = ops::get_file(&mut v.vfs, &inner, &local).map(|bytes| ops::Extracted {
+                bytes,
+                skipped: Vec::new(),
+            });
             let _ = tx.send((v, r));
         });
         self.pending = Some(Pending::GetFile { rx });
@@ -8163,18 +9145,91 @@ impl LuksboxApp {
                 return;
             }
         };
-        let r = if is_dir {
-            v.vfs.rmdir(parent_id, name).map_err(|e| e.to_string())
-        } else {
-            v.vfs.unlink(parent_id, name).map_err(|e| e.to_string())
-        };
-        match r {
-            Ok(()) => {
-                let _ = v.vfs.flush();
-                self.toast_ok(format!("removed {name}"));
+        // A folder goes with everything in it (rmdir alone refused any
+        // folder that was not empty, so it had to be emptied file by file).
+        let r = ops::remove_entry(&mut v.vfs, parent_id, name, is_dir);
+        // Saved even after a partial failure: what was removed is gone.
+        let saved = v.vfs.flush().map_err(|e| e.to_string());
+        match r.and_then(|n| saved.map(|_| n)) {
+            Ok(n) if is_dir => {
+                self.toast_ok(format!(
+                    "removed {} ({n} entr(ies))",
+                    ops::display_name(name)
+                ));
                 self.refresh_listing();
             }
-            Err(e) => self.toast_err(e),
+            Ok(_) => {
+                self.toast_ok(format!("removed {}", ops::display_name(name)));
+                self.refresh_listing();
+            }
+            Err(e) => {
+                self.toast_err(e);
+                self.refresh_listing();
+            }
+        }
+    }
+
+    fn draw_delete_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some((name, is_dir)) = self.pending_delete.clone() else {
+            return;
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("delete-entry-modal"))
+            .frame(
+                Frame::default()
+                    .fill(theme::PANEL)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(20),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(capped_width(ui, 420.0));
+                ui.label(
+                    RichText::new(if is_dir {
+                        "Delete this folder?"
+                    } else {
+                        "Delete this file?"
+                    })
+                    .size(15.0)
+                    .strong(),
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new(&name).strong().monospace().size(13.0));
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(if is_dir {
+                        "The folder and everything in it are removed from the vault. \
+                         This cannot be undone."
+                    } else {
+                        "The file is removed from the vault. This cannot be undone."
+                    })
+                    .color(theme::DANGER),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized([120.0, 30.0], primary_button("Delete"))
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui
+                        .add_sized([120.0, 30.0], ghost_button("Cancel"))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+        if modal.backdrop_response.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if confirm {
+            self.pending_delete = None;
+            self.delete_entry(&name, is_dir);
+        } else if cancel {
+            self.pending_delete = None;
         }
     }
 
@@ -8258,7 +9313,8 @@ impl LuksboxApp {
             }
         } else {
             match file_dialog::pick_folder(
-                rfd::FileDialog::new().set_title("Choose mountpoint (existing empty directory)"),
+                file_dialog::Dialog::new()
+                    .set_title("Choose mountpoint (existing empty directory)"),
             ) {
                 Picked::Path(mp) => mp,
                 Picked::Cancelled => return,
@@ -8306,8 +9362,20 @@ impl LuksboxApp {
         let mut shrink = None;
         let backend = if luksbox_mount::FUSE_BACKEND == "fuse-t" {
             let give_back = shrink_mode == ShrinkOnFinish::GiveBack;
-            match start_mount_subprocess(opened, &mountpoint, give_back) {
-                Ok((child, stderr)) => MountBackend::Subprocess { child, stderr },
+            let sync_mode = std::mem::take(&mut self.mount_sync_mode);
+            let no_apple_double = std::mem::take(&mut self.mount_no_apple_double);
+            match start_mount_subprocess(opened, &mountpoint, give_back, sync_mode, no_apple_double)
+            {
+                Ok(m) => {
+                    if let Some(note) = m.sync_note {
+                        self.toast_ok(note);
+                    }
+                    MountBackend::Subprocess {
+                        child: m.child,
+                        stderr: m.stderr,
+                        bundle: m.bundle,
+                    }
+                }
                 Err(e) => {
                     self.toast_err(format!("could not start mount helper: {e}"));
                     // OpenedVault was consumed; user must reopen the
@@ -8327,6 +9395,8 @@ impl LuksboxApp {
             let control = opened.vfs.shrink_control();
             control.set_mode(shrink_mode);
             shrink = Some(control);
+            // A sync bundle publishes while mounted and at unmount.
+            crate::sync_gui::install_mount_hook();
             std::thread::spawn(move || {
                 let r = luksbox_mount::mount(opened.vfs, &mp_clone, false, sync_mode)
                     .map_err(|e| e.to_string());
@@ -8383,7 +9453,7 @@ impl LuksboxApp {
         if luksbox_mount::FUSE_BACKEND == "fuse-t" {
             egui::Frame::NONE
                 .fill(theme::WARN.linear_multiply(0.12))
-                .stroke(egui::Stroke::new(1.0, theme::WARN))
+                .stroke(egui::Stroke::new(1.0_f32, theme::WARN))
                 .corner_radius(6.0)
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| {
@@ -8563,7 +9633,11 @@ impl LuksboxApp {
                     self.toast_err("mount thread terminated unexpectedly");
                 }
             },
-            MountBackend::Subprocess { child, stderr } => match child.try_wait() {
+            MountBackend::Subprocess {
+                child,
+                stderr,
+                bundle,
+            } => match child.try_wait() {
                 Ok(None) => {
                     // Child still running, nothing to do.
                 }
@@ -8576,12 +9650,22 @@ impl LuksboxApp {
                         .ok()
                         .map(|g| String::from_utf8_lossy(&g).into_owned())
                         .unwrap_or_default();
+                    let synced = if *bundle {
+                        bundle_unmount_summary(&stderr_snapshot)
+                    } else {
+                        None
+                    };
                     self.mount_status = None;
                     self.view = View::Welcome;
                     self.cwd = "/".into();
                     self.listing.clear();
                     if exit_status_is_clean_unmount(status) {
                         self.toast_ok("vault unmounted");
+                        match synced {
+                            Some((true, msg)) => self.toast_ok(msg),
+                            Some((false, msg)) => self.toast_err(msg),
+                            None => {}
+                        }
                     } else {
                         // Non-zero exit can mean libfuse-t aborted
                         // itself during teardown (the original FUSE-T
@@ -8607,6 +9691,310 @@ impl LuksboxApp {
                     self.toast_err(format!("could not poll mount helper: {e}"));
                 }
             },
+        }
+    }
+}
+
+// ---- versions (sync bundles) ---------------------------------------------
+
+/// "12 min ago" for a version list.
+fn ago(secs: u64) -> String {
+    match secs {
+        0..=119 => "just now".into(),
+        120..=7199 => format!("{} min ago", secs / 60),
+        7200..=172_799 => format!("{} h ago", secs / 3600),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
+impl LuksboxApp {
+    /// Show the Versions view of the open sync bundle; the list loads in
+    /// the background (it waits for an upload in progress).
+    fn open_versions(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(VersionsMsg::List(crate::sync_gui::versions()));
+        });
+        self.versions = Some(VersionsState {
+            cwd: "/".into(),
+            rx: Some(rx),
+            ..Default::default()
+        });
+        self.view = View::Versions;
+    }
+
+    fn select_version(&mut self, i: usize) {
+        let Some(st) = self.versions.as_mut() else {
+            return;
+        };
+        let Some(Ok(list)) = &st.list else {
+            return;
+        };
+        let Some(hash) = list.get(i).map(|v| v.hash) else {
+            return;
+        };
+        st.selected = Some(i);
+        st.view = None;
+        st.view_error = None;
+        st.cwd = "/".into();
+        st.rows = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(VersionsMsg::Opened(i, crate::sync_gui::open_version(&hash)));
+        });
+        st.rx = Some(rx);
+    }
+
+    /// Copy `inner` from the selected version back into the vault, on a
+    /// worker (both the vault and the version's view move to it).
+    fn start_restore(&mut self, inner: String) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(st) = self.versions.as_mut() else {
+            return;
+        };
+        let Some(mut view) = st.view.take() else {
+            return;
+        };
+        let Some(mut vault) = self.vault.take() else {
+            st.view = Some(view);
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = crate::sync_gui::restore(&mut view, &mut vault.vfs, &inner);
+            let _ = tx.send((vault, view, r));
+        });
+        self.pending = Some(Pending::Restore { rx });
+    }
+
+    fn draw_versions(&mut self, ui: &mut egui::Ui) {
+        // Background results.
+        if let Some(st) = self.versions.as_mut()
+            && let Some(rx) = &st.rx
+        {
+            match rx.try_recv() {
+                Ok(VersionsMsg::List(l)) => {
+                    st.list = Some(l);
+                    st.rx = None;
+                }
+                Ok(VersionsMsg::Opened(i, r)) => {
+                    // A click on another version since: drop this one.
+                    if st.selected == Some(i) {
+                        match r {
+                            Ok(v) => st.view = Some(v),
+                            Err(e) => st.view_error = Some(e),
+                        }
+                    }
+                    st.rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+                Err(_) => st.rx = None,
+            }
+        }
+
+        let mut back = false;
+        ui.horizontal(|ui| {
+            if ui
+                .button(RichText::new("< Back").color(theme::DIM))
+                .clicked()
+            {
+                back = true;
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(RichText::new("Versions").size(22.0).strong());
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(
+                "Earlier versions of this vault, newest first. Restoring copies a file or \
+                 folder back next to the original, as \"name (restored <date>)\": nothing \
+                 in the vault is replaced. `luksbox sync gc` removes versions older than 30 \
+                 days.",
+            )
+            .color(theme::DIM)
+            .size(12.0),
+        );
+        ui.add_space(12.0);
+        // The vault is away only while a restore runs on it.
+        let vault_gone = self.vault.is_none() && self.pending.is_none();
+        if back || vault_gone || self.versions.is_none() {
+            self.versions = None;
+            self.view = View::Browser;
+            return;
+        }
+
+        let writable = crate::sync_gui::is_writable();
+        let busy = self.pending.is_some();
+        let mut select: Option<usize> = None;
+        let mut enter: Option<String> = None;
+        let mut restore: Option<String> = None;
+        let st = self.versions.as_mut().expect("checked above");
+        ui.columns(2, |cols| {
+            // Left: the versions.
+            let ui = &mut cols[0];
+            match &st.list {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("reading the versions...");
+                    });
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).color(theme::DANGER));
+                }
+                Some(Ok(list)) if list.is_empty() => {
+                    ui.label("No versions yet.");
+                }
+                Some(Ok(list)) => {
+                    ScrollArea::vertical()
+                        .id_salt("versions-list")
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            for (i, v) in list.iter().enumerate() {
+                                let text = format!(
+                                    "{} UTC   {}\n{} - {}",
+                                    v.when,
+                                    ago(v.age_secs),
+                                    v.device,
+                                    v.what
+                                );
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 40.0],
+                                        egui::Button::selectable(st.selected == Some(i), text),
+                                    )
+                                    .clicked()
+                                {
+                                    select = Some(i);
+                                }
+                            }
+                        });
+                }
+            }
+
+            // Right: inside the selected version.
+            let ui = &mut cols[1];
+            if st.selected.is_none() {
+                ui.label(RichText::new("Pick a version to see its files.").color(theme::DIM));
+                return;
+            }
+            if let Some(e) = &st.view_error {
+                ui.label(RichText::new(format!("could not open it: {e}")).color(theme::DANGER));
+                return;
+            }
+            let Some(view) = st.view.as_mut() else {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(if busy {
+                        "restoring..."
+                    } else {
+                        "opening this version..."
+                    });
+                });
+                return;
+            };
+            // R15-I4: names come from the vault (a former key holder may
+            // have written them): shown without control characters.
+            ui.label(
+                RichText::new(ops::display_name(&st.cwd))
+                    .monospace()
+                    .color(theme::DIM),
+            );
+            if st.cwd != "/" && ui.button("..").on_hover_text("Parent folder").clicked() {
+                let parent = match st.cwd.trim_end_matches('/').rsplit_once('/') {
+                    Some(("", _)) | None => "/".to_string(),
+                    Some((p, _)) => p.to_string(),
+                };
+                enter = Some(parent);
+            }
+            if st.rows.is_none() {
+                let read = view.lookup_path(&st.cwd).and_then(|id| view.readdir(id));
+                st.rows = Some(match read {
+                    Ok(entries) => {
+                        let mut rows: Vec<(String, bool, u64)> = entries
+                            .into_iter()
+                            .map(|e| {
+                                let is_dir = e.kind == InodeKind::Directory;
+                                let size = if is_dir {
+                                    0
+                                } else {
+                                    view.stat(e.id).map(|s| s.size).unwrap_or(0)
+                                };
+                                (e.name, is_dir, size)
+                            })
+                            .collect();
+                        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        Ok(rows)
+                    }
+                    Err(e) => Err(e.to_string()),
+                });
+            }
+            let rows = match st.rows.as_ref().expect("read above") {
+                Ok(rows) => rows,
+                Err(e) => {
+                    ui.label(RichText::new(e).color(theme::DANGER));
+                    return;
+                }
+            };
+            if rows.is_empty() {
+                ui.label(RichText::new("(empty folder)").color(theme::FAINT));
+            }
+            ScrollArea::vertical()
+                .id_salt("versions-files")
+                .auto_shrink([false; 2])
+                .show(ui, |ui| {
+                    for (name, is_dir, size) in rows {
+                        let path = join_path(&st.cwd, name);
+                        ui.horizontal(|ui| {
+                            let can = writable && !busy;
+                            if ui
+                                .add_enabled(can, egui::Button::new("Restore"))
+                                .on_hover_text(format!(
+                                    "Copy {} back into the vault as \"... (restored <date>)\"",
+                                    if *is_dir { "this folder" } else { "this file" }
+                                ))
+                                .on_disabled_hover_text(if writable {
+                                    "Wait for the current operation to finish"
+                                } else {
+                                    "The vault is open read-only"
+                                })
+                                .clicked()
+                            {
+                                restore = Some(path.clone());
+                            }
+                            let shown = ops::display_name(name);
+                            if *is_dir {
+                                if ui.link(format!("{shown}/")).clicked() {
+                                    enter = Some(path.clone());
+                                }
+                            } else {
+                                ui.label(shown);
+                                ui.label(
+                                    RichText::new(format_size(*size))
+                                        .small()
+                                        .color(theme::FAINT),
+                                );
+                            }
+                        });
+                    }
+                });
+        });
+
+        if let Some(i) = select {
+            self.select_version(i);
+        }
+        if let Some(dir) = enter
+            && let Some(st) = self.versions.as_mut()
+        {
+            st.cwd = dir;
+            st.rows = None;
+        }
+        if let Some(path) = restore {
+            self.start_restore(path);
         }
     }
 }
@@ -8872,6 +10260,7 @@ impl LuksboxApp {
             &header.keyslots
         };
         ScrollArea::vertical()
+            .id_salt(("page", self.page_visit))
             .auto_shrink([false; 2])
             .show(ui, |ui| {
                 if let Some(unlocked) = deniable_unlocked {
@@ -8880,7 +10269,7 @@ impl LuksboxApp {
                 for (i, slot) in table.iter().enumerate() {
                     Frame::new()
                         .fill(theme::PANEL)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(14)
                         .show(ui, |ui| {
@@ -9372,17 +10761,21 @@ impl LuksboxApp {
                     }
                 }
 
+                #[cfg(target_os = "macos")]
+                let sep_ok = ops::sep_available();
                 // Secure Enclave "Add keyslot" buttons only on macOS.
                 // Plain + biometric enroll directly (no modal); the
                 // hybrid variants open a modal to collect the .kyber
                 // path + seed-file passphrase. Each pre-flights the
                 // enclave before doing anything.
                 #[cfg(target_os = "macos")]
-                if ui
-                    .add_sized(
-                        [row_w, 32.0],
-                        ghost_button("+ Add Secure Enclave keyslot (this Mac)"),
-                    )
+                if add_sized_enabled(
+                    ui,
+                    sep_ok,
+                    [row_w, 32.0],
+                    ghost_button("+ Add Secure Enclave keyslot (this Mac)"),
+                    ops::SEP_UNAVAILABLE,
+                )
                     .on_hover_text(
                         "Adds a Secure Enclave-bound keyslot. The wrap key is sealed by this \
                  Mac's Secure Enclave; no passphrase needed. macOS only. Only opens on the \
@@ -9407,11 +10800,13 @@ impl LuksboxApp {
                     }
                 }
                 #[cfg(target_os = "macos")]
-                if ui
-                    .add_sized(
-                        [row_w, 32.0],
-                        ghost_button("+ Add Secure Enclave + Touch ID keyslot"),
-                    )
+                if add_sized_enabled(
+                    ui,
+                    sep_ok,
+                    [row_w, 32.0],
+                    ghost_button("+ Add Secure Enclave + Touch ID keyslot"),
+                    ops::SEP_UNAVAILABLE,
+                )
                     .on_hover_text(
                         "Adds a Secure Enclave keyslot that requires a Touch ID prompt at every \
                  unlock. Same Mac-bound caveat as the plain Secure Enclave slot. Keep a \
@@ -9435,11 +10830,13 @@ impl LuksboxApp {
                     }
                 }
                 #[cfg(target_os = "macos")]
-                if ui
-                    .add_sized(
-                        [row_w, 32.0],
-                        ghost_button("+ Add hybrid Secure Enclave + ML-KEM-768 keyslot"),
-                    )
+                if add_sized_enabled(
+                    ui,
+                    sep_ok,
+                    [row_w, 32.0],
+                    ghost_button("+ Add hybrid Secure Enclave + ML-KEM-768 keyslot"),
+                    ops::SEP_UNAVAILABLE,
+                )
                     .on_hover_text(
                         "2-factor: this Mac's Secure Enclave AND a separate .kyber seed file \
                  (kept on different storage from the .lbx). Closes the quantum-attack gap of \
@@ -9454,11 +10851,13 @@ impl LuksboxApp {
                     }
                 }
                 #[cfg(target_os = "macos")]
-                if ui
-                    .add_sized(
-                        [row_w, 32.0],
-                        ghost_button("+ Add hybrid Secure Enclave + ML-KEM-1024 keyslot"),
-                    )
+                if add_sized_enabled(
+                    ui,
+                    sep_ok,
+                    [row_w, 32.0],
+                    ghost_button("+ Add hybrid Secure Enclave + ML-KEM-1024 keyslot"),
+                    ops::SEP_UNAVAILABLE,
+                )
                     .on_hover_text(
                         "Same 2-factor shape as the ML-KEM-768 variant but uses ML-KEM-1024 \
                  (NIST Cat-5, AES-256-equivalent PQ strength).",
@@ -9472,11 +10871,13 @@ impl LuksboxApp {
                     }
                 }
                 #[cfg(target_os = "macos")]
-                if ui
-                    .add_sized(
-                        [row_w, 32.0],
-                        ghost_button("+ Add fused Secure Enclave keyslot (+ FIDO2 / passphrase)..."),
-                    )
+                if add_sized_enabled(
+                    ui,
+                    sep_ok,
+                    [row_w, 32.0],
+                    ghost_button("+ Add fused Secure Enclave keyslot (+ FIDO2 / passphrase)..."),
+                    ops::SEP_UNAVAILABLE,
+                )
                     .on_hover_text(
                         "Adds a fused Secure Enclave keyslot that ALSO requires a FIDO2 \
                  authenticator and/or a passphrase at every unlock, optionally hybrid with \
@@ -9545,11 +10946,30 @@ impl LuksboxApp {
                     .iter()
                     .any(|s| s.kind.is_tpm2() || s.kind.is_sep());
 
-                let can_rotate_in_gui = has_passphrase
+                // A sync bundle cannot rotate its master key (the library
+                // refuses it); offering it only led to an error that also
+                // closed the vault.
+                let is_bundle = self
+                    .vault
+                    .as_ref()
+                    .is_some_and(|v| v.vfs.container().is_external());
+                let is_deniable = self
+                    .vault
+                    .as_ref()
+                    .is_some_and(|v| v.vfs.container().is_deniable());
+                // A deniable vault's table above is a placeholder: its
+                // unlocked slot is rotated (passphrase checked first).
+                let deniable_slot = self
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.vfs.container().deniable_unlocked_slot());
+                let can_rotate_in_gui = (has_passphrase
                     && !has_fido2_wrap
                     && !has_fido2_direct
                     && !has_hybrid
-                    && !has_hw_bound;
+                    && !has_hw_bound
+                    && !is_bundle)
+                    || deniable_slot.is_some();
 
                 if can_rotate_in_gui {
                     if ui
@@ -9566,26 +10986,52 @@ impl LuksboxApp {
                         // Pre-populate the form with one passphrase entry
                         // per populated Passphrase slot.
                         let mut entries: Vec<RotateSlotInput> = Vec::new();
-                        for (i, slot) in header.keyslots.iter().enumerate() {
-                            if slot.kind == SlotKind::Passphrase {
-                                entries.push(RotateSlotInput {
-                                    slot_idx: i,
-                                    passphrase: Zeroizing::default(),
-                                });
+                        if let Some(slot_idx) = deniable_slot {
+                            entries.push(RotateSlotInput {
+                                slot_idx,
+                                passphrase: Zeroizing::default(),
+                            });
+                        } else {
+                            for (i, slot) in header.keyslots.iter().enumerate() {
+                                if slot.kind == SlotKind::Passphrase {
+                                    entries.push(RotateSlotInput {
+                                        slot_idx: i,
+                                        passphrase: Zeroizing::default(),
+                                    });
+                                }
                             }
                         }
                         self.rotate_modal = Some(RotateForm {
                             entries,
                             kdf: KdfStrength::Interactive,
+                            deniable: deniable_slot.is_some(),
+                            confirm: Zeroizing::default(),
+                            deniable_ack: false,
                         });
                     }
                 } else {
                     // Rotation isn't available in the GUI for this vault's
                     // slot mix. Show why and point at the CLI.
                     let _ = ui.add_enabled_ui(false, |ui| {
-                        ui.add_sized([row_w, 32.0], ghost_button("Rotate master key  (use CLI)"));
+                        let label = if is_deniable || is_bundle {
+                            "Rotate master key  (not available)"
+                        } else {
+                            "Rotate master key  (use CLI)"
+                        };
+                        ui.add_sized([row_w, 32.0], ghost_button(label));
                     });
-                    let reason = if has_fido2_direct {
+                    // A deniable vault's slot table is encrypted, so the
+                    // one above is a placeholder: it used to say "No
+                    // populated keyslots" (or "use the CLI", which cannot
+                    // rotate one either).
+                    let reason = if is_deniable {
+                        "This deniable vault was opened without a known slot index: \
+                 lock it and open it again to rotate its master key."
+                    } else if is_bundle {
+                        "A sync bundle cannot rotate its master key yet. Export it to a .lbx \
+                 (Versions or `luksbox sync export`), rotate that file, then make a new \
+                 sync bundle from it and delete this one."
+                    } else if has_fido2_direct {
                         "FIDO2-direct slots can't be rotated, the master key IS the authenticator \
                  output, not wrapped. Revoke the slot and recreate the vault to \
                  change keys."
@@ -9627,7 +11073,7 @@ impl LuksboxApp {
             .frame(
                 Frame::default()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(20),
             )
@@ -9681,31 +11127,83 @@ impl LuksboxApp {
                     ui.add_space(6.0);
                 }
 
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("KDF strength for the new wraps (Argon2id)")
+                if form.deniable {
+                    ui.label(
+                        RichText::new("Same passphrase again")
+                            .color(theme::DIM)
+                            .size(12.0),
+                    );
+                    let te = egui::TextEdit::singleline(&mut *form.confirm).password(true);
+                    ui.add_sized([capped_width(ui, 420.0), CONTROL_H], te);
+                    let typed = form.entries.first().map(|e| e.passphrase.as_str());
+                    if !form.confirm.is_empty() && typed != Some(form.confirm.as_str()) {
+                        ui.label(
+                            RichText::new("The two entries differ.")
+                                .color(theme::DANGER)
+                                .size(12.0),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Deniable vault: the passphrase is checked against the \
+                             encrypted slot before anything changes (a typo would \
+                             otherwise lock the vault). The KDF strength stays the one \
+                             you unlock with.",
+                        )
                         .color(theme::DIM)
                         .size(12.0),
-                );
-                egui::ComboBox::from_id_salt("rotate-kdf")
-                    .width(capped_width(ui, 420.0))
-                    .selected_text(form.kdf.label())
-                    .show_ui(ui, |ui| {
-                        for kdf in [
-                            KdfStrength::Interactive,
-                            KdfStrength::Moderate,
-                            KdfStrength::Sensitive,
-                        ] {
-                            ui.selectable_value(&mut form.kdf, kdf, kdf.label());
-                        }
-                    });
+                    );
+                    ui.add_space(6.0);
+                    // Rotation keeps only the slots it is given, and the
+                    // others get random bytes (nothing may show which
+                    // slots were used): with one known slot, every other
+                    // credential of this vault stops working.
+                    ui.label(
+                        RichText::new(
+                            "Only the slot you unlocked with is kept. Every other slot \
+                             of this vault (another passphrase, a backup, a security \
+                             key, a second person) stops working and must be enrolled \
+                             again. LUKSbox cannot tell whether such slots exist.",
+                        )
+                        .color(theme::DANGER)
+                        .size(12.0),
+                    );
+                    ui.checkbox(
+                        &mut form.deniable_ack,
+                        "I understand: the other slots of this vault stop working",
+                    );
+                } else {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("KDF strength for the new wraps (Argon2id)")
+                            .color(theme::DIM)
+                            .size(12.0),
+                    );
+                    egui::ComboBox::from_id_salt("rotate-kdf")
+                        .width(capped_width(ui, 420.0))
+                        .selected_text(form.kdf.label())
+                        .show_ui(ui, |ui| {
+                            for kdf in [
+                                KdfStrength::Interactive,
+                                KdfStrength::Moderate,
+                                KdfStrength::Sensitive,
+                            ] {
+                                ui.selectable_value(&mut form.kdf, kdf, kdf.label());
+                            }
+                        });
+                }
 
                 ui.add_space(14.0);
                 ui.separator();
                 ui.add_space(10.0);
 
-                let can_submit =
-                    form.entries.iter().all(|e| !e.passphrase.is_empty()) && self.pending.is_none();
+                let can_submit = form.entries.iter().all(|e| !e.passphrase.is_empty())
+                    && (!form.deniable
+                        || (form.deniable_ack
+                            && form.entries.first().map(|e| e.passphrase.as_str())
+                                == Some(form.confirm.as_str())))
+                    && self.pending.is_none();
 
                 if ui
                     .add_sized(
@@ -9748,10 +11246,12 @@ impl LuksboxApp {
             // Move the credentials out of the form before spawning so
             // the worker owns its own zeroizing copies.
             let kdf;
+            let deniable;
             let creds: Vec<(usize, zeroize::Zeroizing<String>)>;
             {
                 let f = self.rotate_modal.as_mut().expect("checked above");
                 kdf = f.kdf;
+                deniable = f.deniable;
                 creds = f
                     .entries
                     .iter_mut()
@@ -9769,8 +11269,19 @@ impl LuksboxApp {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let mut opened = opened;
-                let r =
-                    ops::rotate_mvk_passphrase_only(&mut opened.vfs, creds, kdf).map(|_| opened);
+                let r = if deniable {
+                    let pass = creds.first().map(|(_, p)| p.clone()).unwrap_or_default();
+                    match ops::verify_deniable_rotation_passphrase(&opened.vfs, &pass) {
+                        Err(e) => Err((Some(opened), e)),
+                        Ok(kdf) => ops::rotate_mvk_deniable_verified(&mut opened.vfs, creds, kdf)
+                            .map(|()| opened)
+                            .map_err(|e| (None, e)),
+                    }
+                } else {
+                    ops::rotate_mvk_passphrase_only(&mut opened.vfs, creds, kdf)
+                        .map(|()| opened)
+                        .map_err(|e| (None, e))
+                };
                 let _ = tx.send(r);
             });
             self.pending = Some(Pending::RotateMvk(rx));
@@ -9893,6 +11404,7 @@ impl LuksboxApp {
         let next_label = match self.confirm_lock.as_ref().expect("checked above") {
             NavigateAction::OpenRecent(r) => format!("open {}", r.path.display()),
             NavigateAction::OpenPicker => "open another vault".into(),
+            NavigateAction::OpenBundlePicker => "open a sync bundle".into(),
             NavigateAction::OpenManualEntry => "open another vault (manual path entry)".into(),
             NavigateAction::GoCreate => "create a new vault".into(),
             NavigateAction::GoPanic => "go to the PANIC screen".into(),
@@ -9939,7 +11451,7 @@ impl LuksboxApp {
             .frame(
                 Frame::default()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(20),
             )
@@ -10029,7 +11541,7 @@ impl LuksboxApp {
             .frame(
                 Frame::default()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(20),
             )
@@ -10200,7 +11712,7 @@ impl LuksboxApp {
                     .add_sized([browse_w, CONTROL_H], ghost_button("Browse..."))
                     .clicked()
                     && let Some(p) = self.dialog_path(file_dialog::pick_file(
-                        rfd::FileDialog::new().set_title("Vault to destroy"),
+                        file_dialog::Dialog::new().set_title("Vault to destroy"),
                     ))
                 {
                     self.panic.vault = p.display().to_string();
@@ -10224,7 +11736,7 @@ impl LuksboxApp {
                         .add_sized([browse_w, CONTROL_H], ghost_button("Browse..."))
                         .clicked()
                         && let Some(p) = self.dialog_path(file_dialog::pick_file(
-                            rfd::FileDialog::new().set_title("Header sidecar to destroy"),
+                            file_dialog::Dialog::new().set_title("Header sidecar to destroy"),
                         ))
                     {
                         self.panic.header_path = p.display().to_string();
@@ -10311,9 +11823,14 @@ impl LuksboxApp {
         // from the in-flight FIDO2 op; the background thread runs
         // to completion on its own time but the user is free.
         let mut cancel_requested = false;
-        // Esc cancels too. Checked outside the overlay so the input
-        // probe runs even if the Area is hot-blocking other input.
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Esc cancels too, for the touch-wait operations only (the ones
+        // the Cancel button is shown for). Checked outside the overlay so
+        // the input probe runs even if the Area is hot-blocking other
+        // input. Any other job (import, extract, rotation, enroll...)
+        // keeps running with the vault whatever the UI does: "cancelling"
+        // it only detached the view, said "cancelled" while the job went
+        // on, and left the vault locked by the hidden worker.
+        if needs_touch && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             cancel_requested = true;
         }
 
@@ -10348,7 +11865,7 @@ impl LuksboxApp {
                     panel_rect,
                     CornerRadius::same(12),
                     Stroke::new(
-                        1.0,
+                        1.0_f32,
                         if needs_touch {
                             theme::ACCENT
                         } else {
@@ -10456,6 +11973,7 @@ impl LuksboxApp {
         self.draw_deniable_recovery_modal(ctx);
         self.draw_recovery_report_modal(ctx);
         self.draw_forget_recent_modal(ctx);
+        self.draw_delete_confirm_modal(ctx);
 
         // Add-passphrase modal
         let mut close_pp = false;
@@ -12164,7 +13682,15 @@ impl LuksboxApp {
                 .show(ctx, |ui| {
                     ui.label(RichText::new("Folder name").color(theme::DIM).size(12.0));
                     let te = egui::TextEdit::singleline(buf).hint_text("name");
-                    ui.add_sized([capped_width(ui, 280.0), CONTROL_H], te);
+                    let resp = ui.add_sized([capped_width(ui, 280.0), CONTROL_H], te);
+                    // Typing goes straight into the name, and Enter
+                    // creates the folder (it needed a click in the field
+                    // and on Create).
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_mk = true;
+                    } else if ui.memory(|m| m.focused().is_none()) {
+                        resp.request_focus();
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.add(ghost_button("Cancel")).clicked() {
@@ -12186,7 +13712,10 @@ impl LuksboxApp {
                         Ok(parent) => match v.vfs.mkdir(parent, &trimmed) {
                             Ok(_) => {
                                 self.flush_and_notify_capacity();
-                                self.toast_ok(format!("created /{trimmed}"));
+                                self.toast_ok(format!(
+                                    "created {}",
+                                    ops::display_name(&join_path(&cwd, &trimmed))
+                                ));
                                 self.refresh_listing();
                             }
                             Err(e) => self.toast_err(e.to_string()),
@@ -12226,7 +13755,7 @@ impl LuksboxApp {
             .frame(
                 Frame::default()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(20),
             )
@@ -12443,6 +13972,7 @@ impl LuksboxApp {
                     self.toast_ok("passphrase ready, paste it where you need it");
                 }
                 PassgenTarget::CreatePrimary => {
+                    *self.create.passphrase_confirm = value.clone();
                     *self.create.passphrase = value;
                     self.toast_ok("passphrase filled in");
                 }
@@ -12519,6 +14049,13 @@ impl LuksboxApp {
         let slot_idx = req.slot_idx;
         let slot_kind = req.slot_kind;
         let would_be_last = req.would_be_last_active_slot;
+        // R16-17: on a sync bundle the master key stays and the provider
+        // keeps the old keyslot table, so the revoked credential still
+        // reads the vault with other tools.
+        let on_bundle = self
+            .vault
+            .as_ref()
+            .is_some_and(|v| v.vfs.container().is_external());
         let kind_label = match slot_kind {
             SlotKind::Empty => "(empty)",
             SlotKind::Passphrase => "passphrase",
@@ -12561,7 +14098,7 @@ impl LuksboxApp {
             .frame(
                 Frame::default()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(20),
             )
@@ -12573,13 +14110,27 @@ impl LuksboxApp {
                         .strong(),
                 );
                 ui.add_space(10.0);
-                ui.label(format!(
-                    "This will permanently delete the {kind_label} credential in slot \
-                     {slot_idx}. The wrapped master key for that credential is \
-                     overwritten and cannot be recovered, so the passphrase / \
-                     authenticator that unlocked this slot will no longer open the \
-                     vault."
-                ));
+                if on_bundle {
+                    ui.label(format!(
+                        "This deletes the {kind_label} credential in slot {slot_idx} from \
+                         the bundle's newest keyslot table: LuksBox no longer opens the \
+                         vault with it."
+                    ));
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(crate::sync_gui::BUNDLE_REVOKE_WARNING)
+                            .color(theme::WARN)
+                            .strong(),
+                    );
+                } else {
+                    ui.label(format!(
+                        "This will permanently delete the {kind_label} credential in slot \
+                         {slot_idx}. The wrapped master key for that credential is \
+                         overwritten and cannot be recovered, so the passphrase / \
+                         authenticator that unlocked this slot will no longer open the \
+                         vault."
+                    ));
+                }
                 if would_be_last {
                     ui.add_space(10.0);
                     ui.label(
@@ -12638,7 +14189,11 @@ impl LuksboxApp {
             self.revoke_confirm = None;
             if let Some(v) = self.vault.as_mut() {
                 match ops::revoke_keyslot(&mut v.vfs, slot_idx) {
-                    Ok(()) => self.toast_ok(format!("slot {slot_idx} revoked")),
+                    Ok(None) => self.toast_ok(format!("slot {slot_idx} revoked")),
+                    Ok(Some(bundle_warning)) => {
+                        self.toast_ok(format!("slot {slot_idx} revoked"));
+                        self.toast_warn(bundle_warning);
+                    }
                     Err(e) => self.toast_err(e),
                 }
             }
@@ -12662,7 +14217,7 @@ impl LuksboxApp {
             .frame(
                 Frame::default()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(20),
             )
@@ -12767,7 +14322,12 @@ impl LuksboxApp {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         let display_path = path.display().to_string();
-        let file_exists = path.is_file();
+        let bundle = state.bundle;
+        let file_exists = if bundle {
+            crate::sync_gui::is_bundle(&path)
+        } else {
+            path.is_file()
+        };
         let any_related = !state.related.is_empty();
         let delete_mode = state.delete;
         // Destructive option: offered when the .lbx still exists, OR
@@ -12814,9 +14374,28 @@ impl LuksboxApp {
                         .color(theme::WARN),
                     );
                 } else if delete_mode && !can_delete {
-                    ui.label(
+                    ui.label(if bundle {
+                        "Nothing left to delete: this folder is no longer a sync \
+                         bundle. You can still forget the entry."
+                    } else {
                         "Nothing left to delete: the .lbx file is gone and no related \
-                         files were found next to it. You can still forget the entry.",
+                         files were found next to it. You can still forget the entry."
+                    });
+                } else if delete_mode && bundle {
+                    ui.label(
+                        RichText::new(
+                            "Deleting removes every version of this vault from the bundle \
+                             folder, and the changes this computer has not uploaded yet. \
+                             Your sync service then deletes it on every device it syncs \
+                             to (it may keep a copy in its own trash for a while). Files \
+                             in the folder that are not part of the vault are kept.",
+                        )
+                        .color(theme::DANGER),
+                    );
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut state.confirmed,
+                        "I understand: it is deleted on all my devices",
                     );
                 } else if delete_mode {
                     ui.label(
@@ -12830,8 +14409,8 @@ impl LuksboxApp {
                 } else {
                     ui.label(
                         "Forgetting only removes the vault from the recent list. \
-                         The .lbx file on disk stays where it is. You can re-add \
-                         it later via Open existing... and pick the same path.",
+                         The vault on disk stays where it is. You can re-add \
+                         it later via Open... and pick the same path.",
                     );
                 }
                 ui.add_space(14.0);
@@ -12892,7 +14471,27 @@ impl LuksboxApp {
                         });
                     ui.add_space(6.0);
                 }
-                if can_delete {
+                if can_delete && bundle {
+                    ui.vertical_centered(|ui| {
+                        if ui
+                            .add_enabled(
+                                state.confirmed,
+                                egui::Button::new(
+                                    RichText::new(
+                                        "Forget AND delete the sync bundle (IRREVERSIBLE)",
+                                    )
+                                    .color(theme::DANGER),
+                                )
+                                .min_size(egui::vec2(btn_w, CONTROL_H)),
+                            )
+                            .on_disabled_hover_text("Tick the box above first")
+                            .clicked()
+                        {
+                            do_forget_and_delete = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                } else if can_delete {
                     let (label, hover) = if file_exists {
                         (
                             "Forget AND delete the .lbx file + ticked files (IRREVERSIBLE)",
@@ -12949,6 +14548,16 @@ impl LuksboxApp {
         if do_forget {
             self.forget_recent_path(&path);
             self.pending_forget_recent = None;
+        } else if do_forget_and_delete && bundle {
+            self.pending_forget_recent = None;
+            // On failure the entry stays: the bundle may still be there.
+            match crate::sync_gui::delete_bundle(&path) {
+                Ok(msg) => {
+                    self.forget_recent_path(&path);
+                    self.toast_warn(msg);
+                }
+                Err(e) => self.toast_err(format!("could not delete the sync bundle: {e}")),
+            }
         } else if do_forget_and_delete {
             // Unlink the .lbx (if it still exists) and every TICKED
             // related file, THEN forget. If any unlink fails we still
@@ -13005,7 +14614,7 @@ impl LuksboxApp {
             .frame(
                 Frame::default()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(20),
             )
@@ -13096,14 +14705,28 @@ impl LuksboxApp {
         } else {
             return;
         }
-        let toasts = self.toasts.clone();
+        // The three newest only, at most 400 px wide. Every toast box is
+        // a widget in a layer above the page, and egui gives a click to
+        // the topmost widget under the pointer (`interactable(false)` on
+        // the area does not change that): a stack of several toasts,
+        // long ones wrapped, climbed to the top of the window and took
+        // the clicks meant for Lock and Unlock for five seconds.
+        let shown = self.toasts.len().saturating_sub(3);
+        let toasts: Vec<Toast> = self.toasts[shown..].to_vec();
         egui::Area::new(egui::Id::new("toasts"))
             .anchor(egui::Align2::RIGHT_BOTTOM, [-20.0, -20.0])
             .order(egui::Order::Tooltip)
             .interactable(false)
             .show(ctx, |ui| {
-                ui.with_layout(Layout::bottom_up(Align::Max), |ui| {
-                    for t in toasts.iter().rev() {
+                // Top-down, oldest first, left-aligned: the area keeps the
+                // size of the toasts (it is anchored to the bottom right).
+                // A bottom-up, right-aligned layout stretched it to the
+                // space available, about 600 x 400 px, and that invisible
+                // area took the clicks meant for the buttons and rows under
+                // it for as long as a toast was shown.
+                ui.set_max_width(400.0);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    for t in toasts.iter() {
                         let color = match t.kind {
                             ToastKind::Ok => theme::OK,
                             ToastKind::Err => theme::DANGER,
@@ -13111,7 +14734,7 @@ impl LuksboxApp {
                         };
                         Frame::new()
                             .fill(theme::PANEL)
-                            .stroke(Stroke::new(1.0, color))
+                            .stroke(Stroke::new(1.0_f32, color))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
@@ -13168,10 +14791,10 @@ fn size_limit_text(bytes: u64) -> String {
 
 /// Smallest maximum size for a vault created by the GUI: header, default
 /// metadata region and one chunk slot.
-fn new_vault_min_size() -> u64 {
-    luksbox_core::header::HEADER_SIZE as u64
-        + luksbox_format::DEFAULT_METADATA_REGION_SIZE
-        + luksbox_vfs::CHUNK_SLOT_SIZE
+/// Smallest maximum size a new vault with a `metadata_region`-byte
+/// metadata region accepts (the chosen region, not always the default).
+fn new_vault_min_size(metadata_region: u64) -> u64 {
+    luksbox_core::header::HEADER_SIZE as u64 + metadata_region + luksbox_vfs::CHUNK_SLOT_SIZE
 }
 
 /// Slider share kept at the far left for "Unlimited".
@@ -13300,6 +14923,11 @@ fn can_shrink(vfs: &luksbox_vfs::Vfs) -> bool {
 /// State of the "Vault size" dialog.
 struct SizeDialog {
     input: SizeLimitInput,
+    /// The file list region size picked for "Resize", bytes.
+    region: u64,
+    /// Deniable vault: the user ticked "I understand" to resize anyway
+    /// (`Vfs::resize_metadata_region_allow_deniable`).
+    resize_ack: bool,
     /// Deniable vault: the user ticked "I understand" to give back the
     /// free space anyway (`Vfs::shrink_allow_deniable`).
     deniable_ack: bool,
@@ -13322,9 +14950,12 @@ enum ShrinkPromptTarget {
 
 impl LuksboxApp {
     fn open_size_dialog(&mut self) {
+        self.space_report_cache = None;
         if let Some(v) = &self.vault {
             self.size_dialog = Some(SizeDialog {
                 input: SizeLimitInput::new(v.vfs.max_vault_size()),
+                region: v.vfs.container().header.metadata_size,
+                resize_ack: false,
                 deniable_ack: false,
             });
         }
@@ -13361,16 +14992,34 @@ impl LuksboxApp {
         let Some(v) = self.vault.as_mut() else {
             return;
         };
-        let report = match v.vfs.space_report() {
-            Ok(r) => r,
-            Err(e) => {
-                self.size_dialog = None;
-                self.toast_err(format!("could not read the vault's size: {e}"));
-                return;
-            }
+        // The file-list gauge serializes the whole tree: computed with
+        // the report, at most once a second, not on every repaint.
+        let cached = self
+            .space_report_cache
+            .as_ref()
+            .filter(|(t, _, _)| t.elapsed() < Duration::from_secs(1))
+            .map(|(_, r, f)| (*r, *f));
+        let (report, file_list) = match cached {
+            Some(c) => c,
+            None => match v.vfs.space_report() {
+                Ok(r) => {
+                    let f = v.vfs.metadata_budget_status();
+                    self.space_report_cache = Some((std::time::Instant::now(), r, f));
+                    (r, f)
+                }
+                Err(e) => {
+                    self.size_dialog = None;
+                    self.toast_err(format!("could not read the vault's size: {e}"));
+                    return;
+                }
+            },
         };
         let shrinkable = can_shrink(&v.vfs);
         let deniable = v.vfs.container().is_deniable();
+        let region_now = v.vfs.container().header.metadata_size;
+        let resizable = v.vfs.can_resize_metadata_region();
+        let in_bundle = v.vfs.container().is_external();
+        let mut resize = false;
         let tolerant = !v.vfs.tolerated_inodes().is_empty();
         let min = v.vfs.minimum_vault_size();
         let max = report.file_size.saturating_add(free.unwrap_or(0));
@@ -13385,7 +15034,7 @@ impl LuksboxApp {
             .frame(
                 Frame::default()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(20),
             )
@@ -13404,6 +15053,32 @@ impl LuksboxApp {
                         };
                         row("File size", format_size(report.file_size));
                         row("Metadata (fixed)", format_size(report.fixed_size));
+                        // How full the file list is (names, folders and the
+                        // chunk lists of files up to 1 MiB): it cannot be
+                        // enlarged, so say it before new files are refused.
+                        row(
+                            "File list",
+                            format!(
+                                "{}% full ({} of {})",
+                                file_list.entries_used_pct(),
+                                format_size(
+                                    file_list
+                                        .used_bytes
+                                        .saturating_sub(file_list.free_list_bytes)
+                                        as u64
+                                ),
+                                format_size(file_list.budget_bytes as u64)
+                            ),
+                        );
+                        // Room the list of free space may take: never
+                        // refuses anything (a save shortens it), but a
+                        // smaller region must leave room for it.
+                        if file_list.free_list_bytes > 0 {
+                            row(
+                                "Free-space list",
+                                format!("up to {}", format_size(file_list.free_list_bytes as u64)),
+                            );
+                        }
                         row("Used by files", format_size(report.used));
                         row("Free inside", format_size(report.free_inside));
                         if let Some(f) = free {
@@ -13433,6 +15108,87 @@ impl LuksboxApp {
                     .clicked()
                 {
                     apply = true;
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.label(RichText::new("File list region").strong());
+                if resizable {
+                    let how = if in_bundle {
+                        "Its pages are rewritten in this device's outbox and published as a \
+                         new commit, which other devices merge with their changes."
+                    } else {
+                        "The vault is rewritten next to itself (needs free space for one \
+                         copy); the original stays as it was until the new copy is complete."
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "Holds the names, folders and the chunk lists of files up to 1 MB. \
+                             Larger when it is filling up; smaller makes every save cheaper. {how}"
+                        ))
+                        .color(theme::DIM)
+                        .size(12.0),
+                    );
+                    if deniable {
+                        ui.label(
+                            RichText::new(
+                                "Deniable vault: the data moves by the size difference (and a \
+                                 smaller region shrinks the file), so anyone who has an older \
+                                 copy of the file (backups, sync history, disk images) can see \
+                                 that it changed shape.",
+                            )
+                            .color(theme::WARN)
+                            .size(12.0),
+                        );
+                        ui.checkbox(&mut dialog.resize_ack, "I understand, resize it anyway");
+                    }
+                    const MIB: u64 = 1024 * 1024;
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("resize-file-list")
+                            .selected_text(format_size(dialog.region))
+                            .show_ui(ui, |ui| {
+                                // Same counts as the create form (about
+                                // 700 files of 1 MB per MiB).
+                                for (mib, files) in [
+                                    (64u64, "45 000"),
+                                    (32, "22 000"),
+                                    (16, "11 000"),
+                                    (8, "5 600"),
+                                    (4, "2 800"),
+                                    (1, "700"),
+                                ] {
+                                    let label = format!(
+                                        "{}: about {files} files of 1 MB{}",
+                                        format_size(mib * MIB),
+                                        if mib * MIB == region_now {
+                                            " (current)"
+                                        } else {
+                                            ""
+                                        }
+                                    );
+                                    ui.selectable_value(&mut dialog.region, mib * MIB, label);
+                                }
+                            });
+                        if ui
+                            .add_enabled(
+                                dialog.region != region_now && (!deniable || dialog.resize_ack),
+                                primary_button("Resize"),
+                            )
+                            .clicked()
+                        {
+                            resize = true;
+                        }
+                    });
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Not resizable while the vault is read-only or opened in recovery \
+                             mode.",
+                        )
+                        .color(theme::DIM)
+                        .size(12.0),
+                    );
                 }
 
                 ui.add_space(12.0);
@@ -13547,6 +15303,7 @@ impl LuksboxApp {
             close = true;
         }
         let new_max = dialog.input.bytes;
+        let new_region = dialog.region;
         if pref_changed {
             preferences::save(&self.prefs);
         }
@@ -13576,6 +15333,28 @@ impl LuksboxApp {
                 Ok(freed) => self.toast_ok(format!("gave back {}", format_size(freed))),
                 Err(e) => self.toast_err(format!("could not give back free space: {e}")),
             }
+        }
+        if resize && self.pending.is_some() {
+            self.toast_err("busy: wait for the current operation to finish, then try again");
+        } else if resize && let Some(v) = self.vault.take() {
+            // On a worker: it copies the whole vault.
+            let (tx, rx) = std::sync::mpsc::channel::<VaultRet<(u64, u64)>>();
+            // The deniable acknowledgment gates the button above.
+            if let Some(d) = self.size_dialog.as_mut() {
+                d.resize_ack = false;
+            }
+            std::thread::spawn(move || {
+                let mut v = v;
+                let old = v.vfs.container().header.metadata_size;
+                let r = if v.vfs.container().is_deniable() {
+                    v.vfs.resize_metadata_region_allow_deniable(new_region)
+                } else {
+                    v.vfs.resize_metadata_region(new_region)
+                };
+                let r = r.map(|()| (old, new_region)).map_err(|e| e.to_string());
+                let _ = tx.send((v, r));
+            });
+            self.pending = Some(Pending::ResizeMetadata { rx });
         }
         if close {
             self.size_dialog = None;
@@ -13613,7 +15392,7 @@ impl LuksboxApp {
             .frame(
                 Frame::default()
                     .fill(theme::PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(20),
             )
@@ -13739,9 +15518,37 @@ mod path_hints {
     }
 }
 
+/// `path` with its vault extension switched for the create form's
+/// vault type: `secret.lbx` <-> `secret.lbxs`, and a bundle name without
+/// an extension gets `.lbxs`. Other names are kept as typed.
+fn swap_vault_extension(path: &str, bundle: bool) -> String {
+    if bundle {
+        if let Some(stem) = path.strip_suffix(".lbx") {
+            return format!("{stem}.lbxs");
+        }
+        if !path.is_empty() && !path.ends_with(['/', '\\']) && Path::new(path).extension().is_none()
+        {
+            return format!("{path}.lbxs");
+        }
+    } else if let Some(stem) = path.strip_suffix(".lbxs") {
+        return format!("{stem}.lbx");
+    }
+    path.to_owned()
+}
+
 const FORM_FIELD_MAX_W: f32 = 600.0;
 const FORM_FIELD_MIN_W: f32 = 120.0;
 const CONTROL_H: f32 = 28.0;
+
+/// A vault path input: the body font (the small monospace one was hard to
+/// read), the text centered in the control height with room around it
+/// (a plain single-line edit draws it against the top edge).
+fn path_edit<'t>(text: &'t mut String, hint: impl Into<egui::WidgetText>) -> egui::TextEdit<'t> {
+    egui::TextEdit::singleline(text)
+        .hint_text(hint)
+        .vertical_align(egui::Align::Center)
+        .margin(egui::Margin::symmetric(8, 4))
+}
 
 /// The cipher a deniable unlock form selects.
 fn deniable_cipher_suite(c: &CipherChoice) -> luksbox_core::CipherSuite {
@@ -14080,6 +15887,25 @@ fn shorten_middle(s: &str, max_chars: usize) -> String {
 /// Coloured bar (red->green) + numeric estimate. Drawn under a passphrase
 /// field. Empty input renders nothing, keeps the form quiet until the
 /// user starts typing.
+/// "Confirm" entry under a new passphrase, with a mismatch hint.
+fn confirm_field(ui: &mut egui::Ui, confirm: &mut String, passphrase: &str) {
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("Confirm passphrase")
+            .color(theme::DIM)
+            .size(12.0),
+    );
+    let te = egui::TextEdit::singleline(confirm).password(true);
+    ui.add_sized([form_width(ui), CONTROL_H], te);
+    if !confirm.is_empty() && confirm != passphrase {
+        ui.label(
+            RichText::new("does not match")
+                .color(theme::WARN)
+                .size(12.0),
+        );
+    }
+}
+
 fn strength_meter(ui: &mut egui::Ui, passphrase: &str) {
     if passphrase.is_empty() {
         return;
@@ -14106,7 +15932,7 @@ fn strength_meter(ui: &mut egui::Ui, passphrase: &str) {
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(3),
-        Stroke::new(1.0, theme::BORDER),
+        Stroke::new(1.0_f32, theme::BORDER),
         egui::StrokeKind::Inside,
     );
     ui.add_space(2.0);
@@ -14127,7 +15953,7 @@ fn primary_button(text: impl Into<egui::WidgetText>) -> egui::Button<'static> {
 fn ghost_button(text: impl Into<egui::WidgetText>) -> egui::Button<'static> {
     egui::Button::new(text.into().color(theme::DIM))
         .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0, theme::BORDER))
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
         .min_size(Vec2::new(0.0, 28.0))
 }
 
@@ -14148,7 +15974,7 @@ fn bullet(ui: &mut egui::Ui, title: &str, body: &str) {
 fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
         .fill(theme::PANEL)
-        .stroke(Stroke::new(1.0, theme::BORDER))
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(18)
         .show(ui, |ui| {
@@ -14281,27 +16107,81 @@ fn start_mount_subprocess(
     opened: OpenedVault,
     mountpoint: &Path,
     shrink_on_close: bool,
-) -> Result<
-    (
-        std::process::Child,
-        std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    ),
-    String,
-> {
-    use std::io::{Read as _, Write as _};
-    use std::process::Stdio;
-    use zeroize::Zeroize as _;
-
+    sync_mode: bool,
+    no_apple_double: bool,
+) -> Result<HelperMount, String> {
     let helper = locate_helper_binary().ok_or_else(|| {
         "could not find the `luksbox` CLI binary alongside the GUI \
          (expected at the same directory as the running luksbox-gui \
           executable; on macOS this is LUKSbox.app/Contents/MacOS/)"
             .to_string()
     })?;
+    let profile = helper_sandbox_profile()?;
+    spawn_mount_helper(
+        &helper,
+        profile.as_deref(),
+        opened,
+        mountpoint,
+        shrink_on_close,
+        sync_mode,
+        no_apple_double,
+    )
+}
+
+/// What `start_mount_subprocess` started.
+struct HelperMount {
+    child: std::process::Child,
+    stderr: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    /// The vault is a sync bundle: the helper holds its session.
+    bundle: bool,
+    /// What ending the GUI's own session of the bundle did (uploaded the
+    /// last changes, merged), for a toast.
+    sync_note: Option<String>,
+}
+
+/// `start_mount_subprocess` with the helper binary and the sandbox
+/// profile given (`None`: unsandboxed).
+///
+/// A sync bundle is handed over as a bundle (protocol v3, as the Windows
+/// background mount does): its vault is saved, the GUI's session is
+/// finished the way locking finishes it (what was saved is uploaded, the
+/// lease removed, this device's state for the bundle released), and the
+/// helper opens its own session with the key, which publishes while
+/// mounted and at unmount.
+fn spawn_mount_helper(
+    helper: &Path,
+    profile: Option<&Path>,
+    opened: OpenedVault,
+    mountpoint: &Path,
+    shrink_on_close: bool,
+    sync_mode: bool,
+    no_apple_double: bool,
+) -> Result<HelperMount, String> {
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+    use zeroize::Zeroize as _;
 
     // 1. Pull out everything we'll need AFTER the OpenedVault drops.
     let vault_path = opened.vault_path.clone();
     let header_path = opened.header_path.clone();
+    let bundle = crate::sync_gui::is_bundle(&vault_path);
+    // The anchor the vault was opened with (`--anchor`, or the automatic
+    // one of a vault in a cloud folder), as the CLI hands it on: without
+    // it the helper's writes did not move the anchor forward, a gap in
+    // rollback detection. A bundle has none (it keeps its rollback state
+    // on each device), nor a detached header.
+    let anchor_path = if bundle {
+        None
+    } else {
+        opened.vfs.container().anchor_path().map(Path::to_path_buf)
+    };
+    // This device's sync state, which the helper's session uses (and its
+    // sandbox must let it write).
+    let sync_dir = if bundle {
+        Some(crate::sync_gui::state_dir()?)
+    } else {
+        None
+    };
     let mvk = opened.vfs.container().mvk_clone();
     // Deniable handoff state (None for standard vaults). Captured
     // before the drop so we still have access to the open container.
@@ -14313,8 +16193,20 @@ fn start_mount_subprocess(
 
     // 2. Drop the OpenedVault now to release the file lock. After
     // this point the .lbx file has no flock holder; the child can
-    // acquire it.
+    // acquire it. A bundle's vault is saved first, as locking does.
+    let mut opened = opened;
+    if bundle {
+        let _ = opened.vfs.flush();
+    }
     drop(opened);
+    // 2a. A bundle: finish this process's session (upload, merge, lease),
+    // which releases this device's state for the bundle: the helper's
+    // own session takes it next.
+    let sync_note = if bundle {
+        crate::sync_gui::finish_active_session()
+    } else {
+        None
+    };
 
     // 2b. Pre-flight: confirm no OTHER process (e.g. a stale
     // mount-fuse-t-helper from a previous failed unmount, or a CLI
@@ -14328,14 +16220,36 @@ fn start_mount_subprocess(
     // dedicated error message so the user immediately knows to
     // hunt for the other process. Detached header (if any) is
     // probed too; child's `lock_handles` locks both.
-    preflight_vault_unlocked(&vault_path, header_path.as_deref())?;
+    // (A bundle is a folder; its exclusivity is this device's state lock,
+    // which the helper's open reports.)
+    if !bundle {
+        preflight_vault_unlocked(&vault_path, header_path.as_deref())?;
+    }
 
     // 3. Spawn the child. Optionally wrap with macOS sandbox-exec
     // for defense-in-depth (opt-in via LUKSBOX_SANDBOX_HELPER=1
     // until validated end-to-end on macOS hosts).
-    let mut cmd = build_helper_command(&helper, &vault_path, header_path.as_deref(), mountpoint)?;
+    let mut cmd = helper_command(
+        helper,
+        profile,
+        &vault_path,
+        header_path.as_deref(),
+        anchor_path.as_deref(),
+        sync_dir.as_deref(),
+        mountpoint,
+    );
     if shrink_on_close {
         cmd.arg("--shrink-on-close");
+    }
+    if let Some(a) = &anchor_path {
+        cmd.arg("--anchor").arg(a);
+    }
+    // "Eager flush (--sync)" was only honoured by the in-process mount.
+    if sync_mode {
+        cmd.arg("--sync");
+    }
+    if no_apple_double {
+        cmd.arg("--no-apple-double");
     }
     cmd.stdin(Stdio::piped());
     // stdout is irrelevant - the helper doesn't print anything on
@@ -14367,6 +16281,10 @@ fn start_mount_subprocess(
     let mut mvk_bytes: [u8; 32] = *mvk.as_bytes();
     let write_res = (|| -> std::io::Result<()> {
         match deniable_handoff {
+            None if bundle => {
+                stdin.write_all(&[0x03u8])?;
+                stdin.write_all(&mvk_bytes)?;
+            }
             None => {
                 stdin.write_all(&[0x01u8])?;
                 stdin.write_all(&mvk_bytes)?;
@@ -14428,7 +16346,12 @@ fn start_mount_subprocess(
     // and zeroizes its inner storage. The child now has its own
     // copy, will reconstruct a MasterVolumeKey from it, and zeroize
     // its stdin buffer.
-    Ok((child, stderr_buf))
+    Ok(HelperMount {
+        child,
+        stderr: stderr_buf,
+        bundle,
+        sync_note,
+    })
 }
 
 /// Pre-flight probe to verify that no other process is currently
@@ -14516,6 +16439,43 @@ fn stderr_tail(s: &str, n: usize) -> String {
     }
 }
 
+/// The line the mount helper writes when a bundle's mount ends, before
+/// its last upload (`UNMOUNT_UPLOAD_LINE` in the command line).
+const BUNDLE_UNMOUNT_LINE: &str = "luksbox: unmounted, uploading the last changes";
+
+/// What the mount helper's sync session did at unmount, from the lines
+/// it writes on stderr after `BUNDLE_UNMOUNT_LINE` (`report_finish` in
+/// the command line; the notes it prints at start are before it), for a
+/// toast: `(all went well, message)`, or `None` if it said nothing.
+fn bundle_unmount_summary(stderr: &str) -> Option<(bool, String)> {
+    let (_, after) = stderr.rsplit_once(BUNDLE_UNMOUNT_LINE)?;
+    let mut parts = Vec::new();
+    let mut ok = true;
+    for line in after.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("published commit ") {
+            let seq = rest.split_whitespace().next().unwrap_or("");
+            parts.push(format!("uploaded commit {seq}"));
+        } else if line.starts_with("merged ") {
+            parts.push(line.to_string());
+        } else if let Some(rest) = line.strip_prefix("note: ") {
+            parts.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("warning: ") {
+            ok = false;
+            parts.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix("luksbox: publishing at unmount failed: ") {
+            ok = false;
+            parts.push(format!(
+                "upload at unmount failed ({rest}); the changes are kept on this device \
+                 and uploaded the next time the bundle opens"
+            ));
+        }
+    }
+    if parts.is_empty() {
+        parts.push("nothing new to upload".into());
+    }
+    Some((ok, format!("Sync bundle: {}", parts.join(", "))))
+}
+
 /// True if the helper subprocess's exit status represents a clean
 /// unmount, even if it's not strictly `status.success()`.
 ///
@@ -14559,6 +16519,26 @@ fn exit_status_is_clean_unmount(status: std::process::ExitStatus) -> bool {
     false
 }
 
+/// `ui.add_sized(size, widget)`, greyed out with `why` on hover unless
+/// `enabled` (a disabled widget never reports a click).
+#[cfg(target_os = "macos")]
+fn add_sized_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    size: [f32; 2],
+    widget: impl egui::Widget,
+    why: &str,
+) -> egui::Response {
+    let r = ui
+        .add_enabled_ui(enabled, |ui| ui.add_sized(size, widget))
+        .inner;
+    if enabled {
+        r
+    } else {
+        r.on_disabled_hover_text(why)
+    }
+}
+
 /// Construct the `Command` that will spawn the FUSE-T mount helper.
 ///
 /// By default this is a direct invocation:
@@ -14566,143 +16546,203 @@ fn exit_status_is_clean_unmount(status: std::process::ExitStatus) -> bool {
 ///   /Applications/LUKSbox.app/Contents/MacOS/luksbox \
 ///     mount-fuse-t-helper [--header HDR] <vault> <mountpoint>
 ///
-/// When `LUKSBOX_SANDBOX_HELPER=1` is set in the environment, the
-/// invocation is wrapped with macOS `sandbox-exec` using the
+/// With a `profile` (`helper_sandbox_profile`: `LUKSBOX_SANDBOX_HELPER=1`),
+/// the invocation is wrapped with macOS `sandbox-exec` using the
 /// profile shipped at `dist/macos/sandbox/fuse-t-helper.sb`. The
-/// sandbox restricts the helper to:
-/// - File I/O on the vault file's parent directory + the
-///   mountpoint's parent directory only.
-/// - Network bind/connect on `127.0.0.1` only (FUSE-T's NFS
-///   loopback transport).
-/// - Process exec only of binaries under FUSE-T's install paths
-///   and `/sbin/mount{,_nfs,_nfs4}` / `/sbin/umount`.
-/// - No reads outside system dylibs, FUSE-T paths, vault dir,
-///   mountpoint dir, and our own .app bundle.
+/// sandbox restricts the helper (and the FUSE-T processes it starts) to:
+/// - File writes in the folders of the vault, its detached header and
+///   its rollback anchor, this device's sync state for a sync bundle,
+///   plus the temporary folders.
+/// - Reads of those, the mountpoint directory itself, system
+///   libraries, FUSE-T's install and our own .app bundle (and the
+///   metadata of any path, for path resolution).
+/// - Network on localhost only (FUSE-T's NFS loopback transport).
+/// - Exec of this helper, FUSE-T's NFS server and `/sbin/mount`,
+///   `mount_nfs`, `umount` only.
 ///
 /// Defense in depth against a future libfuse-t.dylib vulnerability
 /// (e.g. an RCE in its NFS RPC parser) trying to fork shells,
 /// exfiltrate data, or read other files under the user's UID.
 ///
-/// Opt-in until validated on real macOS hosts. The sandbox profile
-/// language is undocumented (TinyScheme-based, only public examples
-/// are in `/System/Library/Sandbox/Profiles/`), so a too-tight rule
-/// could break mount in subtle ways. Default off ships safe; we'll
-/// flip the default once we have confirmation from CI + manual
-/// macOS testing that the profile permits everything libfuse-t
-/// actually needs.
+/// Opt-in. The sandbox profile language is undocumented (TinyScheme-
+/// based, only public examples are in `/System/Library/Sandbox/Profiles/`)
+/// and the operation names change between macOS releases: the first
+/// profile did not even parse on macOS 26 (an unknown operation stops
+/// the whole profile, so every sandboxed mount failed). The current one
+/// was checked on macOS 26 with FUSE-T 1.2.9 (mount, I/O, unmount, with
+/// an anchor outside the vault folder); flip the default once CI or
+/// more releases confirm it.
 ///
 /// On non-macOS targets the sandbox-wrapping branch is dead code
 /// (FUSE-T is macOS-only), but we keep the function platform-portable
 /// so the build compiles unchanged on Linux/Windows.
-fn build_helper_command(
+fn helper_command(
     helper: &Path,
+    profile: Option<&Path>,
     vault: &Path,
     header: Option<&Path>,
+    anchor: Option<&Path>,
+    sync_dir: Option<&Path>,
     mountpoint: &Path,
-) -> Result<std::process::Command, String> {
-    use std::process::Command;
-
-    // Sandbox opt-in. Re-read on every spawn so a user can flip the
-    // env var without restarting the GUI.
-    let sandbox_enabled = matches!(
-        std::env::var("LUKSBOX_SANDBOX_HELPER").as_deref(),
-        Ok("1") | Ok("true") | Ok("yes")
-    );
-
-    if cfg!(target_os = "macos") && sandbox_enabled {
-        if let Some(profile_path) = locate_sandbox_profile() {
-            let mut cmd = Command::new("/usr/bin/sandbox-exec");
-            // -D <KEY=VAL> injects parameters into the profile,
-            // available via (param "KEY") in Scheme.
-            //
-            // Round 12 fix R12-07: canonicalize vault + mountpoint
-            // (and header, if provided) BEFORE deriving the parent
-            // directory for the sandbox `subpath` rule. If the
-            // user-supplied path contains a symlinked component
-            // (e.g. `~/Documents` is itself a symlink), the
-            // child's later `canonicalize()` resolves to a different
-            // string than the parent passed in, the sandbox rule
-            // doesn't match, and the mount fails closed for confusing
-            // reasons. Resolving upfront keeps the failure modes the
-            // user sees consistent.
-            let vault_canon = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
-            let mp_canon = mountpoint
-                .canonicalize()
-                .unwrap_or_else(|_| mountpoint.to_path_buf());
-            let header_canon: Option<PathBuf> =
-                header.map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
-            let vault_dir = vault_canon
-                .parent()
-                .unwrap_or_else(|| Path::new("/"))
-                .to_path_buf();
-            let mp_dir = mp_canon
-                .parent()
-                .unwrap_or_else(|| Path::new("/"))
-                .to_path_buf();
-            // Round 12 fix R12-03 (sandbox profile side): if a
-            // detached header is in use, allow the helper to open
-            // its parent directory. Without this the sandbox would
-            // deny the open even though the helper canonicalized
-            // the path correctly. Falls back to VAULT_DIR (which the
-            // sandbox already allow-lists) when no header is supplied
-            // so the param expansion is always defined.
-            let header_dir = header_canon
-                .as_ref()
-                .and_then(|p| p.parent().map(|q| q.to_path_buf()))
-                .unwrap_or_else(|| vault_dir.clone());
-            let bundle_dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.canonicalize().ok())
-                .and_then(|p| p.parent().map(|q| q.to_path_buf()))
-                .unwrap_or_else(|| PathBuf::from("/"));
-            cmd.arg("-D")
-                .arg(format!("VAULT_DIR={}", vault_dir.display()));
-            cmd.arg("-D")
-                .arg(format!("MOUNTPOINT_DIR={}", mp_dir.display()));
-            cmd.arg("-D")
-                .arg(format!("HEADER_DIR={}", header_dir.display()));
-            cmd.arg("-D").arg(format!(
-                "HOME={}",
-                std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
-            ));
-            cmd.arg("-D")
-                .arg(format!("BUNDLE_DIR={}", bundle_dir.display()));
-            cmd.arg("-f").arg(profile_path);
-            cmd.arg(helper);
-            cmd.arg("mount-fuse-t-helper");
-            if let Some(hp) = header {
-                cmd.arg("--header").arg(hp);
-            }
-            cmd.arg(vault).arg(mountpoint);
-            return Ok(cmd);
-        }
-        // Hard-fail when sandboxing was explicitly requested but the
-        // profile is missing. Previously the code logged a warning to
-        // stderr and fell through to an unsandboxed spawn, which on a
-        // packaged .app sends the warning to /dev/null and silently
-        // downgrades a security-conscious user back to no isolation.
-        // The whole point of the opt-in is that the user told us they
-        // want sandboxing; honor that or refuse, never silently
-        // weaken. The error surfaces in the GUI toast.
-        return Err(
-            "LUKSBOX_SANDBOX_HELPER=1 is set but the sandbox profile was \
-             not found in the .app bundle's Resources directory \
-             (expected: <bundle>/Contents/Resources/fuse-t-helper.sb). \
-             Refusing to spawn the helper unsandboxed. Either unset \
-             LUKSBOX_SANDBOX_HELPER (and accept no sandboxing), or \
-             reinstall LUKSbox so the bundle ships the profile."
-                .to_string(),
+) -> std::process::Command {
+    if let Some(profile) = profile {
+        return sandboxed_helper_command(
+            helper, vault, header, anchor, sync_dir, mountpoint, profile,
         );
     }
-
     // Default path: direct invocation of the helper, no sandbox wrap.
-    let mut cmd = Command::new(helper);
+    let mut cmd = std::process::Command::new(helper);
     cmd.arg("mount-fuse-t-helper");
     if let Some(hp) = header {
         cmd.arg("--header").arg(hp);
     }
     cmd.arg(vault).arg(mountpoint);
-    Ok(cmd)
+    strip_secret_env(&mut cmd);
+    cmd
+}
+
+/// The sandbox profile to run the helper under: `None` unless
+/// `LUKSBOX_SANDBOX_HELPER=1` (macOS; re-read on every spawn so a user
+/// can flip it without restarting the GUI).
+///
+/// Hard-fails when sandboxing was explicitly requested but the profile
+/// is missing. Previously the code logged a warning to stderr and fell
+/// through to an unsandboxed spawn, which on a packaged .app sends the
+/// warning to /dev/null and silently downgrades a security-conscious
+/// user back to no isolation. The whole point of the opt-in is that the
+/// user told us they want sandboxing; honor that or refuse, never
+/// silently weaken. The error surfaces in the GUI toast.
+fn helper_sandbox_profile() -> Result<Option<PathBuf>, String> {
+    let sandbox_enabled = matches!(
+        std::env::var("LUKSBOX_SANDBOX_HELPER").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    );
+    if !(cfg!(target_os = "macos") && sandbox_enabled) {
+        return Ok(None);
+    }
+    locate_sandbox_profile().map(Some).ok_or_else(|| {
+        "LUKSBOX_SANDBOX_HELPER=1 is set but the sandbox profile was \
+         not found in the .app bundle's Resources directory \
+         (expected: <bundle>/Contents/Resources/fuse-t-helper.sb). \
+         Refusing to spawn the helper unsandboxed. Either unset \
+         LUKSBOX_SANDBOX_HELPER (and accept no sandboxing), or \
+         reinstall LUKSbox so the bundle ships the profile."
+            .to_string()
+    })
+}
+
+/// The helper run under `sandbox-exec` with `profile_path`
+/// (`LUKSBOX_SANDBOX_HELPER=1`): `-D` gives the profile the folders it
+/// opens up, all canonical, and the helper is exec'd by its canonical
+/// path, the only binary of ours the profile lets run.
+fn sandboxed_helper_command(
+    helper: &Path,
+    vault: &Path,
+    header: Option<&Path>,
+    anchor: Option<&Path>,
+    sync_dir: Option<&Path>,
+    mountpoint: &Path,
+    profile_path: &Path,
+) -> std::process::Command {
+    use std::process::Command;
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    // -D <KEY=VAL> injects parameters into the profile,
+    // available via (param "KEY") in Scheme.
+    //
+    // Round 12 fix R12-07: canonicalize vault + mountpoint
+    // (and header, if provided) BEFORE deriving the parent
+    // directory for the sandbox `subpath` rule. If the
+    // user-supplied path contains a symlinked component
+    // (e.g. `~/Documents` is itself a symlink), the
+    // child's later `canonicalize()` resolves to a different
+    // string than the parent passed in, the sandbox rule
+    // doesn't match, and the mount fails closed for confusing
+    // reasons. Resolving upfront keeps the failure modes the
+    // user sees consistent.
+    let vault_canon = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
+    let mp_canon = mountpoint
+        .canonicalize()
+        .unwrap_or_else(|_| mountpoint.to_path_buf());
+    let header_canon: Option<PathBuf> =
+        header.map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+    let anchor_canon: Option<PathBuf> =
+        anchor.map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+    let helper_canon = helper
+        .canonicalize()
+        .unwrap_or_else(|_| helper.to_path_buf());
+    let vault_dir = vault_canon
+        .parent()
+        .unwrap_or_else(|| Path::new("/"))
+        .to_path_buf();
+    // Round 12 fix R12-03 (sandbox profile side): if a
+    // detached header is in use, allow the helper to open
+    // its parent directory. Without this the sandbox would
+    // deny the open even though the helper canonicalized
+    // the path correctly. Falls back to VAULT_DIR (which the
+    // sandbox already allow-lists) when no header is supplied
+    // so the param expansion is always defined.
+    let header_dir = header_canon
+        .as_ref()
+        .and_then(|p| p.parent().map(|q| q.to_path_buf()))
+        .unwrap_or_else(|| vault_dir.clone());
+    // The rollback anchor the helper verifies and rewrites on
+    // every save (`--anchor`, or the automatic one in the
+    // application data folder): the same, else the helper's
+    // open fails with "anchor: Operation not permitted".
+    let anchor_dir = anchor_canon
+        .as_ref()
+        .and_then(|p| p.parent().map(|q| q.to_path_buf()))
+        .unwrap_or_else(|| vault_dir.clone());
+    // A sync bundle: this device's sync state (the session's lock, its
+    // staged changes and identity, the folder registry). The vault
+    // folder otherwise, which adds nothing.
+    let sync_dir = sync_dir
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()))
+        .unwrap_or_else(|| vault_dir.clone());
+    let bundle_dir = helper_canon
+        .parent()
+        .map(|q| q.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    for (k, v) in [
+        ("VAULT_DIR", &vault_dir),
+        ("HEADER_DIR", &header_dir),
+        ("ANCHOR_DIR", &anchor_dir),
+        ("SYNC_DIR", &sync_dir),
+        ("MOUNTPOINT", &mp_canon),
+        ("BUNDLE_DIR", &bundle_dir),
+        ("HELPER", &helper_canon),
+    ] {
+        cmd.arg("-D").arg(format!("{k}={}", v.display()));
+    }
+    cmd.arg("-f").arg(profile_path);
+    // The canonical path: the profile allows exec of exactly it.
+    cmd.arg(&helper_canon);
+    cmd.arg("mount-fuse-t-helper");
+    if let Some(hp) = header {
+        cmd.arg("--header").arg(hp);
+    }
+    cmd.arg(vault).arg(mountpoint);
+    strip_secret_env(&mut cmd);
+    cmd
+}
+
+/// Unlock secrets the command line reads from the environment. The
+/// helper gets the master key on stdin and needs none of them; a GUI
+/// started from a shell that exported one would otherwise hand it to the
+/// helper and on to FUSE-T's NFS server and mount tool.
+const SECRET_ENV: [&str; 6] = [
+    "LUKSBOX_PASSPHRASE",
+    "LUKSBOX_NEW_PASSPHRASE",
+    "LUKSBOX_SEED_PASSPHRASE",
+    "LUKSBOX_SLOT_PASSPHRASE",
+    "LUKSBOX_TPM_PIN",
+    "LUKSBOX_FIDO2_PIN",
+];
+
+fn strip_secret_env(cmd: &mut std::process::Command) {
+    for k in SECRET_ENV {
+        cmd.env_remove(k);
+    }
 }
 
 /// Find the sandbox profile file that ships in the .app bundle's
@@ -15012,10 +17052,10 @@ impl LuksboxApp {
                     {
                         let picked = match form.mode {
                             DeniableMode::Create => file_dialog::save_file(
-                                rfd::FileDialog::new().set_title("Save deniable-header file"),
+                                file_dialog::Dialog::new().set_title("Save deniable-header file"),
                             ),
                             DeniableMode::Verify => file_dialog::pick_file(
-                                rfd::FileDialog::new().set_title("Open deniable-header file"),
+                                file_dialog::Dialog::new().set_title("Open deniable-header file"),
                             ),
                         };
                         match picked {
@@ -15574,5 +17614,459 @@ mod browser_row_tests {
         assert_eq!(rename_selection_end("noext"), 5);
         assert_eq!(rename_selection_end(".bashrc"), 7);
         assert_eq!(rename_selection_end("été.txt"), 3);
+    }
+}
+
+#[cfg(test)]
+mod create_form_tests {
+    use super::swap_vault_extension;
+
+    #[test]
+    fn switching_vault_type_switches_the_extension() {
+        assert_eq!(
+            swap_vault_extension("/d/secret.lbx", true),
+            "/d/secret.lbxs"
+        );
+        assert_eq!(
+            swap_vault_extension("/d/secret.lbxs", false),
+            "/d/secret.lbx"
+        );
+        assert_eq!(swap_vault_extension("/d/secret", true), "/d/secret.lbxs");
+        // Kept as typed: already right, another extension, a folder, empty.
+        assert_eq!(
+            swap_vault_extension("/d/secret.lbxs", true),
+            "/d/secret.lbxs"
+        );
+        assert_eq!(
+            swap_vault_extension("/d/secret.lbx", false),
+            "/d/secret.lbx"
+        );
+        assert_eq!(
+            swap_vault_extension("/d/secret.vault", true),
+            "/d/secret.vault"
+        );
+        assert_eq!(swap_vault_extension("/d/", true), "/d/");
+        assert_eq!(swap_vault_extension("", true), "");
+    }
+}
+
+#[cfg(test)]
+mod gui_scenarios;
+
+#[cfg(all(test, target_os = "macos"))]
+mod helper_command_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn args(cmd: &std::process::Command) -> Vec<String> {
+        std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn shipped_profile() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../dist/macos/sandbox/fuse-t-helper.sb")
+    }
+
+    /// The sandboxed helper command gives the shipped profile every
+    /// parameter it uses, as canonical paths (the rules match canonical
+    /// paths only), execs the helper by its canonical path, and hands the
+    /// helper none of the unlock secrets of the GUI's environment.
+    #[test]
+    fn sandboxed_helper_command_gives_the_profile_what_it_needs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for d in ["bin", "v", "h", "a", "mnt", "state"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let helper = root.join("bin/luksbox");
+        let (vault, header, anchor) = (
+            root.join("v/v.lbx"),
+            root.join("h/v.hdr"),
+            root.join("a/v.anchor"),
+        );
+        for f in [&helper, &vault, &header, &anchor] {
+            std::fs::write(f, b"").unwrap();
+        }
+        // Reached through a symlinked folder, as `~/Documents` may be.
+        std::os::unix::fs::symlink(root.join("v"), root.join("link")).unwrap();
+        let profile = shipped_profile();
+        let cmd = sandboxed_helper_command(
+            &helper,
+            &root.join("link/v.lbx"),
+            Some(&header),
+            Some(&anchor),
+            Some(&root.join("state")),
+            &root.join("mnt"),
+            &profile,
+        );
+        let a = args(&cmd);
+        assert_eq!(a[0], "/usr/bin/sandbox-exec");
+        let params: Vec<(String, String)> = a
+            .windows(2)
+            .filter(|w| w[0] == "-D")
+            .filter_map(|w| {
+                w[1].split_once('=')
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+            })
+            .collect();
+        let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("VAULT_DIR"), Some(root.join("v").display().to_string()));
+        assert_eq!(
+            get("HEADER_DIR"),
+            Some(root.join("h").display().to_string())
+        );
+        assert_eq!(
+            get("ANCHOR_DIR"),
+            Some(root.join("a").display().to_string())
+        );
+        assert_eq!(
+            get("SYNC_DIR"),
+            Some(root.join("state").display().to_string())
+        );
+        assert_eq!(
+            get("MOUNTPOINT"),
+            Some(root.join("mnt").display().to_string())
+        );
+        assert_eq!(
+            get("BUNDLE_DIR"),
+            Some(root.join("bin").display().to_string())
+        );
+        assert_eq!(get("HELPER"), Some(helper.display().to_string()));
+        // Every (param "NAME") of the shipped profile is given.
+        let text = std::fs::read_to_string(&profile).unwrap();
+        for part in text.split("(param \"").skip(1) {
+            let name = part.split('"').next().unwrap();
+            assert!(
+                get(name).is_some(),
+                "profile parameter {name} is not passed"
+            );
+        }
+        // -f <profile>, then the helper by the path the profile allows.
+        let f = a.iter().position(|x| x == "-f").unwrap();
+        assert_eq!(a[f + 1], profile.display().to_string());
+        assert_eq!(a[f + 2], helper.display().to_string());
+        assert_eq!(a[f + 3], "mount-fuse-t-helper");
+        for k in SECRET_ENV {
+            assert!(
+                cmd.get_envs().any(|(n, v)| n == k && v.is_none()),
+                "{k} is not removed from the helper's environment"
+            );
+        }
+    }
+
+    /// The same command, run for real through `sandbox-exec` and FUSE-T, as
+    /// `start_mount_subprocess` runs it: master key on stdin, `--anchor` to
+    /// an anchor outside the vault folder, a file written through the
+    /// mount, unmounted, read back. Needs FUSE-T and the CLI binary in
+    /// `LUKSBOX_TEST_HELPER`; skipped without them (it mounts).
+    #[test]
+    fn sandboxed_helper_mounts_with_an_anchor_elsewhere() {
+        use std::io::Write as _;
+        let Some(helper) = std::env::var_os("LUKSBOX_TEST_HELPER").map(PathBuf::from) else {
+            eprintln!("[skip] set LUKSBOX_TEST_HELPER to a luksbox binary built with fuse-t");
+            return;
+        };
+        if !Path::new("/Library/Application Support/fuse-t").exists() {
+            eprintln!("[skip] FUSE-T is not installed");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (vdir, adir, mnt) = (root.join("vaults"), root.join("usbstick"), root.join("mnt"));
+        for d in [&vdir, &adir, &mnt] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (vault, anchor) = (vdir.join("v.lbx"), adir.join("v.anchor"));
+        let cli = |args: &[&std::ffi::OsStr]| {
+            std::process::Command::new(&helper)
+                .args(args)
+                .env("LUKSBOX_PASSPHRASE", "sandbox-test-pw")
+                .env("LUKSBOX_ACCEPT_WEAK", "1")
+                .env("LUKSBOX_SYNC_STATE_DIR", root.join("state"))
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let o = cli(&[
+            "create".as_ref(),
+            vault.as_os_str(),
+            "--anchor".as_ref(),
+            anchor.as_os_str(),
+        ]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let mvk = {
+            let c = luksbox_format::container::Container::open(
+                &vault,
+                None,
+                luksbox_format::container::UnlockMaterial::Passphrase(b"sandbox-test-pw"),
+            )
+            .unwrap();
+            c.mvk_clone()
+        };
+        let mut cmd = sandboxed_helper_command(
+            &helper,
+            &vault,
+            None,
+            Some(&anchor),
+            None,
+            &mnt,
+            &shipped_profile(),
+        );
+        cmd.arg("--anchor").arg(&anchor);
+        cmd.stdin(std::process::Stdio::piped());
+        cmd.stdout(std::process::Stdio::null());
+        cmd.stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(&[0x01]).unwrap();
+            stdin.write_all(mvk.as_bytes()).unwrap();
+        }
+        let mounted = || {
+            let out = std::process::Command::new("/sbin/mount").output().unwrap();
+            String::from_utf8_lossy(&out.stdout).contains(&format!(" on {} (", mnt.display()))
+        };
+        let start = Instant::now();
+        while !mounted() {
+            if let Ok(Some(status)) = child.try_wait() {
+                let mut err = String::new();
+                use std::io::Read as _;
+                let _ = child.stderr.take().unwrap().read_to_string(&mut err);
+                panic!("the sandboxed helper exited ({status}) without mounting:\n{err}");
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "not mounted after 20 s"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::fs::write(mnt.join("through-the-sandbox.txt"), b"sandboxed write").unwrap();
+        let o = cli(&["umount".as_ref(), mnt.as_os_str()]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let status = child.wait().unwrap();
+        assert!(status.success(), "helper exit: {status}");
+        let o = cli(&[
+            "cat".as_ref(),
+            vault.as_os_str(),
+            "--anchor".as_ref(),
+            anchor.as_os_str(),
+            "/through-the-sandbox.txt".as_ref(),
+        ]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(o.stdout, b"sandboxed write");
+    }
+
+    /// A sync bundle mounted the way the GUI mounts one with FUSE-T: the
+    /// GUI's session is finished (what it saved is uploaded), the helper
+    /// opens its own with the key (hand-off v3), and a file written
+    /// through the mount is published at unmount: another device reads
+    /// it. Unsandboxed, then under the shipped profile. Needs FUSE-T and
+    /// `LUKSBOX_TEST_HELPER`; skipped without them (it mounts).
+    #[test]
+    fn a_sync_bundle_mounts_through_the_helper_and_publishes_at_unmount() {
+        let _env = crate::test_env_lock();
+        let Some(helper) = std::env::var_os("LUKSBOX_TEST_HELPER").map(PathBuf::from) else {
+            eprintln!("[skip] set LUKSBOX_TEST_HELPER to a luksbox binary built with fuse-t");
+            return;
+        };
+        if !Path::new("/Library/Application Support/fuse-t").exists() {
+            eprintln!("[skip] FUSE-T is not installed");
+            return;
+        }
+        const PW: &str = "bundle-helper-test-pw";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (drive, mnt) = (root.join("GoogleSync"), root.join("mnt"));
+        let (st_a, st_b) = (root.join("state-a"), root.join("state-b"));
+        for d in [&drive, &mnt] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let bundle = drive.join("v.lbxs");
+        let cli = |args: &[&std::ffi::OsStr], state: &Path, label: &str| {
+            std::process::Command::new(&helper)
+                .args(args)
+                .env("LUKSBOX_PASSPHRASE", PW)
+                .env("LUKSBOX_NEW_PASSPHRASE", PW)
+                .env("LUKSBOX_ACCEPT_WEAK", "1")
+                .env("LUKSBOX_SYNC_STATE_DIR", state)
+                .env("LUKSBOX_DEVICE_LABEL", label)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let o = cli(
+            &[
+                "create".as_ref(),
+                bundle.as_os_str(),
+                "--metadata-size".as_ref(),
+                "2M".as_ref(),
+            ],
+            &st_a,
+            "a",
+        );
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let mounted = || {
+            let out = std::process::Command::new("/sbin/mount").output().unwrap();
+            String::from_utf8_lossy(&out.stdout).contains(&format!(" on {} (", mnt.display()))
+        };
+        // SAFETY: test-only, under `test_env_lock`; the GUI's session and
+        // the helper it starts use this device's state (state-a).
+        unsafe {
+            std::env::set_var("LUKSBOX_SYNC_STATE_DIR", &st_a);
+            std::env::set_var("LUKSBOX_DEVICE_LABEL", "a");
+        }
+        for (round, sandboxed) in [(1, false), (2, true)] {
+            // The GUI's open, and a file saved in its browser.
+            let c = crate::sync_gui::open_with_material(
+                &bundle,
+                None,
+                luksbox_format::container::UnlockMaterial::Passphrase(PW.as_bytes()),
+            )
+            .unwrap();
+            let mut vfs = luksbox_vfs::Vfs::open(c).unwrap();
+            let id = vfs
+                .create(vfs.root_id(), &format!("browser-{round}.txt"))
+                .unwrap();
+            vfs.write(id, 0, b"saved in the browser").unwrap();
+            let opened = OpenedVault {
+                vfs,
+                vault_path: bundle.clone(),
+                header_path: None,
+                anchor_path: None,
+                cipher_label: String::new(),
+                has_fido2: false,
+                has_hybrid_pq: false,
+                has_tpm: false,
+                deniable_fido2_recovery: None,
+                deniable_tpm_blob_path: None,
+                tolerated_inodes: Vec::new(),
+                create_warning: None,
+            };
+            let profile = sandboxed.then(shipped_profile);
+            let mut m = spawn_mount_helper(
+                &helper,
+                profile.as_deref(),
+                opened,
+                &mnt,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(m.bundle);
+            assert!(
+                m.sync_note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("uploaded commit")),
+                "the GUI's session did not upload what it saved: {:?}",
+                m.sync_note
+            );
+            assert!(
+                !crate::sync_gui::session_active(),
+                "the GUI's session is still open"
+            );
+            let stderr =
+                |m: &HelperMount| String::from_utf8_lossy(&m.stderr.lock().unwrap()).into_owned();
+            let start = Instant::now();
+            while !mounted() {
+                if let Ok(Some(status)) = m.child.try_wait() {
+                    std::thread::sleep(Duration::from_millis(200));
+                    panic!(
+                        "round {round}: the helper exited ({status}) without mounting:\n{}",
+                        stderr(&m)
+                    );
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "round {round}: not mounted after 20 s:\n{}",
+                    stderr(&m)
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let name = format!("mounted-{round}.txt");
+            std::fs::write(mnt.join(&name), b"written through the mount").unwrap();
+            let o = cli(&["umount".as_ref(), mnt.as_os_str()], &st_a, "a");
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            let status = m.child.wait().unwrap();
+            assert!(
+                exit_status_is_clean_unmount(status),
+                "round {round}: helper exit {status}:\n{}",
+                stderr(&m)
+            );
+            // What the GUI toasts (the drain thread may still be on the
+            // last lines for a moment).
+            let start = Instant::now();
+            let summary = loop {
+                if let Some(s) = bundle_unmount_summary(&stderr(&m)) {
+                    break s;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "round {round}: no upload reported at unmount:\n{}",
+                    stderr(&m)
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            };
+            assert!(
+                summary.0 && summary.1.contains("uploaded commit"),
+                "{summary:?}"
+            );
+            // Published, not only saved here: another device reads both.
+            for (file, want) in [
+                (
+                    format!("/browser-{round}.txt"),
+                    &b"saved in the browser"[..],
+                ),
+                (format!("/{name}"), &b"written through the mount"[..]),
+            ] {
+                let o = cli(
+                    &["cat".as_ref(), bundle.as_os_str(), file.as_ref()],
+                    &st_b,
+                    "b",
+                );
+                assert!(
+                    o.status.success(),
+                    "round {round}, {file}: {}",
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                assert_eq!(o.stdout, want, "round {round}, {file}");
+            }
+        }
+        // SAFETY: as above.
+        unsafe {
+            std::env::remove_var("LUKSBOX_SYNC_STATE_DIR");
+            std::env::remove_var("LUKSBOX_DEVICE_LABEL");
+        }
+    }
+
+    #[test]
+    fn the_unmount_toast_says_what_the_helper_published() {
+        // Notes from the start of the helper are not about the upload.
+        let start = "note: memory not locked\nwarning: LUKSBOX_SYNC_STATE_DIR is set\n\
+                     luksbox-mount-helper: Vfs ready, calling mount\n";
+        assert_eq!(bundle_unmount_summary(start), None);
+        assert_eq!(
+            bundle_unmount_summary(&format!(
+                "{start}{BUNDLE_UNMOUNT_LINE}\nluksbox-mount-helper: mount returned cleanly\n"
+            )),
+            Some((true, "Sync bundle: nothing new to upload".into()))
+        );
+        assert_eq!(
+            bundle_unmount_summary(&format!(
+                "{start}{BUNDLE_UNMOUNT_LINE}\npublished commit #7 to /x/v.lbxs\n\
+                 merged 1 concurrent commit(s)\n"
+            )),
+            Some((
+                true,
+                "Sync bundle: uploaded commit #7, merged 1 concurrent commit(s)".into()
+            ))
+        );
+        let (ok, msg) = bundle_unmount_summary(&format!(
+            "{start}{BUNDLE_UNMOUNT_LINE}\nluksbox: publishing at unmount failed: io: disk full\n"
+        ))
+        .unwrap();
+        assert!(!ok && msg.contains("disk full") && msg.contains("kept on this device"));
     }
 }

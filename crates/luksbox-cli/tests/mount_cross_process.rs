@@ -174,15 +174,29 @@ struct MountProcess {
 
 impl MountProcess {
     fn spawn(dir: &Path, vault: &str, mountpoint: &Path) -> Self {
+        Self::spawn_with(dir, vault, mountpoint, &[], &[])
+    }
+
+    /// [`spawn`](Self::spawn) with extra environment (a sync bundle's
+    /// per-device state folder and label) and `mount` flags.
+    fn spawn_with(
+        dir: &Path,
+        vault: &str,
+        mountpoint: &Path,
+        env: &[(&str, &str)],
+        flags: &[&str],
+    ) -> Self {
         let log = dir.join("mount.log");
         let out = File::create(&log).expect("create mount log");
         let child = Command::new(bin())
             .arg("mount")
             .arg("-f")
+            .args(flags)
             .arg(vault)
             .arg(mountpoint)
             .current_dir(dir)
             .envs(ENV)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(out.try_clone().expect("clone log handle"))
             .stderr(out)
@@ -318,6 +332,212 @@ fn umount_from_another_process_releases_the_mount() {
     );
 }
 
+/// Linux and macOS: a sync bundle made with `luksbox create
+/// <folder>.lbxs` mounts (foreground), takes a write through the mount,
+/// and publishes it when a second process unmounts: another device (its
+/// own sync state) then reads the file.
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn a_created_bundle_mounts_and_publishes_at_umount() {
+    if !mount_backend_or_skip() {
+        return;
+    }
+    let _serial = one_mount_test_at_a_time();
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let state = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (st_a, st_b) = (state("state-a"), state("state-b"));
+    let as_device = |args: &[&str], st: &str, label: &str| {
+        Command::new(bin())
+            .args(args)
+            .current_dir(dir)
+            .envs(ENV)
+            .env("LUKSBOX_SYNC_STATE_DIR", st)
+            .env("LUKSBOX_DEVICE_LABEL", label)
+            .output()
+            .expect("spawn binary")
+    };
+
+    assert_ok(
+        &as_device(&["create", "v.lbxs", "--metadata-size", "2M"], &st_a, "a"),
+        "create a sync bundle",
+    );
+    std::fs::write(dir.join("hello.txt"), b"hello from the bundle").unwrap();
+    assert_ok(
+        &as_device(&["put", "v.lbxs", "hello.txt", "/hello.txt"], &st_a, "a"),
+        "put",
+    );
+
+    let mountpoint = new_mountpoint(dir);
+    let mut mount = MountProcess::spawn_with(
+        dir,
+        "v.lbxs",
+        &mountpoint,
+        &[
+            ("LUKSBOX_SYNC_STATE_DIR", &st_a),
+            ("LUKSBOX_DEVICE_LABEL", "a"),
+        ],
+        &[],
+    );
+    let hello = in_mount(&mountpoint, "hello.txt");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(data) = std::fs::read(&hello) {
+            assert_eq!(data, b"hello from the bundle", "read through the mount");
+            break;
+        }
+        if let Some(status) = mount.child.try_wait().expect("try_wait") {
+            panic!("luksbox mount exited early ({status}):\n{}", mount.log());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} not readable 30 s after starting luksbox mount:\n{}",
+            hello.display(),
+            mount.log()
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+    std::fs::write(
+        in_mount(&mountpoint, "written.txt"),
+        b"written through a bundle mount",
+    )
+    .expect("write through the mount");
+
+    let out = Command::new(bin())
+        .arg("umount")
+        .arg(&mountpoint)
+        .current_dir(dir)
+        .output()
+        .expect("spawn luksbox umount");
+    assert_ok(&out, "luksbox umount of the bundle mount");
+    let status = mount.wait_exit(Duration::from_secs(30)).unwrap_or_else(|| {
+        panic!(
+            "luksbox mount still running 30 s after luksbox umount:\n{}",
+            mount.log()
+        )
+    });
+    assert!(
+        status.success(),
+        "luksbox mount exited with {status} after umount:\n{}",
+        mount.log()
+    );
+
+    // Published before the mount process exited: another device reads it.
+    assert_ok(
+        &as_device(&["get", "v.lbxs", "/written.txt", "out.txt"], &st_b, "b"),
+        "get on another device",
+    );
+    assert_eq!(
+        std::fs::read(dir.join("out.txt")).unwrap(),
+        b"written through a bundle mount"
+    );
+}
+
+/// Mounts a new vault with `flags`, waits until it is usable, runs `body`
+/// on the mountpoint, and unmounts.
+#[cfg(all(target_os = "macos", feature = "fuse-t"))]
+fn with_fuse_t_mount(flags: &[&str], body: impl FnOnce(&Path, &Path)) {
+    let _serial = one_mount_test_at_a_time();
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    assert_ok(&run(dir, &["create", "vault.lbx"]), "create");
+    std::fs::write(dir.join("ready.txt"), b"ready").unwrap();
+    assert_ok(
+        &run(dir, &["put", "vault.lbx", "ready.txt", "/ready.txt"]),
+        "put",
+    );
+    let mountpoint = new_mountpoint(dir);
+    let mut mount = MountProcess::spawn_with(dir, "vault.lbx", &mountpoint, &[], flags);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !mountpoint.join("ready.txt").exists() {
+        if let Some(status) = mount.child.try_wait().expect("try_wait") {
+            panic!("luksbox mount exited early ({status}):\n{}", mount.log());
+        }
+        assert!(Instant::now() < deadline, "not mounted:\n{}", mount.log());
+        thread::sleep(Duration::from_millis(200));
+    }
+    body(dir, &mountpoint);
+    assert_ok(
+        &run(dir, &["umount", &mountpoint.to_string_lossy()]),
+        "umount",
+    );
+    assert!(mount.wait_exit(Duration::from_secs(30)).is_some());
+}
+
+/// A file marked the way macOS marks every download.
+#[cfg(all(target_os = "macos", feature = "fuse-t"))]
+fn quarantined_file(dir: &Path, data: &[u8]) -> PathBuf {
+    let file = dir.join("download.bin");
+    std::fs::write(&file, data).unwrap();
+    let out = Command::new("/usr/bin/xattr")
+        .args(["-w", "com.apple.quarantine", "0081;00000000;Safari;"])
+        .arg(&file)
+        .output()
+        .expect("run xattr");
+    assert_ok(&out, "xattr -w");
+    file
+}
+
+/// Default FUSE-T mount: copying a downloaded file in keeps its data.
+/// With `noappledouble` always on, `cp` failed and left an empty file.
+#[cfg(all(target_os = "macos", feature = "fuse-t"))]
+#[test]
+fn a_quarantined_file_copies_into_a_default_mount() {
+    if !mount_backend_or_skip() {
+        return;
+    }
+    with_fuse_t_mount(&[], |dir, mountpoint| {
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let src = quarantined_file(dir, &data);
+        for tool in ["/bin/cp", "/usr/bin/ditto"] {
+            let dst = mountpoint.join("copied.bin");
+            let out = Command::new(tool).arg(&src).arg(&dst).output().unwrap();
+            assert_ok(&out, tool);
+            assert!(std::fs::read(&dst).unwrap() == data, "{tool}: data differs");
+            std::fs::remove_file(&dst).unwrap();
+        }
+    });
+}
+
+/// `--no-apple-double` (issue #43): no `._*` file, even for a file whose
+/// extended attributes macOS wants to keep; plain writes still work.
+#[cfg(all(target_os = "macos", feature = "fuse-t"))]
+#[test]
+fn no_apple_double_keeps_sidecar_files_out() {
+    if !mount_backend_or_skip() {
+        return;
+    }
+    // FUSE-T before 1.2.9 ignores the option.
+    let supported = [
+        "/usr/local/lib/libfuse-t.dylib",
+        "/opt/homebrew/lib/libfuse-t.dylib",
+    ]
+    .iter()
+    .filter_map(|p| std::fs::read(p).ok())
+    .any(|lib| lib.windows(15).any(|w| w == b"--noappledouble"));
+    if !supported {
+        eprintln!("[skip] this FUSE-T has no noappledouble support");
+        return;
+    }
+    with_fuse_t_mount(&["--no-apple-double"], |_, mountpoint| {
+        let file = mountpoint.join("a.txt");
+        std::fs::write(&file, b"plain write").unwrap();
+        // Refused by FUSE-T; without the option this makes ._a.txt.
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-w", "user.test", "v"])
+            .arg(&file)
+            .output()
+            .expect("run xattr");
+        assert_eq!(std::fs::read(&file).unwrap(), b"plain write");
+        let sidecars: Vec<_> = std::fs::read_dir(mountpoint)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("._"))
+            .collect();
+        assert!(sidecars.is_empty(), "{sidecars:?}");
+    });
+}
+
 /// Unmounts a Windows mountpoint that is still mounted when dropped (the
 /// test failed half-way), so a failed run leaves no background mount.
 #[cfg(target_os = "windows")]
@@ -422,5 +642,96 @@ fn background_mount_returns_and_umount_releases_it() {
     assert_eq!(
         std::fs::read(dir.join("out.txt")).unwrap(),
         b"written through the background mount"
+    );
+}
+
+/// Windows: a sync bundle mounts in the background too. The `mount`
+/// process unlocks it, ends its own sync session, and hands the key to the
+/// hidden process (hand-off protocol v3), which opens its own session
+/// with it, holds the mount and publishes at unmount: another device then
+/// sees what was written through the mount.
+#[cfg(target_os = "windows")]
+#[test]
+fn background_mount_of_a_sync_bundle_publishes_at_umount() {
+    if !mount_backend_or_skip() {
+        return;
+    }
+    let _serial = one_mount_test_at_a_time();
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let state = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let as_device = |args: &[&str], st: &str, label: &str| {
+        Command::new(bin())
+            .args(args)
+            .current_dir(dir)
+            .envs(ENV)
+            .env("LUKSBOX_SYNC_STATE_DIR", st)
+            .env("LUKSBOX_DEVICE_LABEL", label)
+            .output()
+            .expect("spawn binary")
+    };
+    let (st_a, st_b) = (state("state-a"), state("state-b"));
+
+    assert_ok(&run(dir, &["create", "vault.lbx"]), "create");
+    std::fs::write(dir.join("hello.txt"), b"hello from the bundle").unwrap();
+    assert_ok(
+        &run(dir, &["put", "vault.lbx", "hello.txt", "/hello.txt"]),
+        "put",
+    );
+    assert_ok(
+        &as_device(&["sync", "convert", "vault.lbx", "v.lbxs"], &st_a, "a"),
+        "sync convert",
+    );
+
+    let mountpoint = new_mountpoint(dir);
+    let _unmount = UnmountOnDrop(mountpoint.clone());
+    let out = as_device(
+        &["mount", "v.lbxs", &mountpoint.to_string_lossy()],
+        &st_a,
+        "a",
+    );
+    assert_ok(&out, "background luksbox mount of a sync bundle");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("(background, pid "),
+        "expected the background notice, got: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read(in_mount(&mountpoint, "hello.txt")).expect("read through the mount"),
+        b"hello from the bundle"
+    );
+    std::fs::write(
+        in_mount(&mountpoint, "written.txt"),
+        b"written through a background bundle mount",
+    )
+    .expect("write through the mount");
+
+    let out = Command::new(bin())
+        .arg("umount")
+        .arg(&mountpoint)
+        .current_dir(dir)
+        .output()
+        .expect("spawn luksbox umount");
+    assert_ok(&out, "luksbox umount of the background bundle mount");
+
+    // Another device (its own state) reads the commit the mount published
+    // at unmount; the publish may still be finishing when the drive
+    // letter goes away.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let out = as_device(&["get", "v.lbxs", "/written.txt", "out.txt"], &st_b, "b");
+        if out.status.success() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "written.txt not in the bundle 30 s after umount:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(
+        std::fs::read(dir.join("out.txt")).unwrap(),
+        b"written through a background bundle mount"
     );
 }

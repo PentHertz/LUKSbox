@@ -15,6 +15,8 @@ use luksbox_vfs::{FileId, InodeKind, Vfs};
 use zeroize::Zeroizing;
 
 mod passphrase;
+mod secret_env;
+mod sync_cmd;
 mod wizard;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn StdError>>;
@@ -439,7 +441,17 @@ enum Command {
     /// Create a new encrypted container. The first keyslot's kind is set by
     /// `--kind` (passphrase by default; pass `--kind fido2` to make slot 0 a
     /// FIDO2 hardware keyslot, requires a connected authenticator).
+    ///
+    /// A path ending in `.lbxs` creates a sync bundle instead: a vault kept
+    /// as a folder in Dropbox, Google Drive, OneDrive, iCloud Drive,
+    /// Nextcloud or Syncthing (only changed parts upload, edits on several
+    /// devices are merged, rollback by the provider is detected), for
+    /// example `luksbox create ~/Dropbox/vault.lbxs`. A bundle takes no
+    /// `--header`, `--anchor`, `--max-size` or v2 format. To turn an
+    /// existing vault into one: `luksbox sync convert`.
     Create {
+        /// The vault file to create, or a folder ending in `.lbxs` to
+        /// create a sync bundle.
         path: PathBuf,
         /// Cipher suite: aes (AES-256-GCM-SIV, default), aes-gcm
         /// (AES-256-GCM) or chacha (ChaCha20-Poly1305).
@@ -507,12 +519,16 @@ enum Command {
         /// PREALLOCATED at create time regardless of how much data you
         /// store, so an otherwise-empty vault is already ~64 MiB on
         /// disk (a v3 vault also writes a same-size `.lbx.meta-bak`
-        /// mirror, so ~128 MiB total). The region holds the encrypted
-        /// directory tree; 64 MiB gives headroom for thousands of
-        /// files / many GiB of chunk references. Lower it (e.g. `4M`,
-        /// `1M`) for small vaults to shrink the footprint -- this only
-        /// caps how many files/chunks the vault can hold, not the data
-        /// size of any one file. Higher values are rejected here at the
+        /// mirror, so ~128 MiB total), and every save rewrites both.
+        /// The region holds the encrypted directory tree: about 1.5 KB
+        /// per file of 1 MB (files up to 1 MiB keep their chunk list
+        /// there), about 150 bytes per larger file, about 40 bytes per
+        /// tiny one, so 64 MiB holds about 45 000 files of 1 MB and far
+        /// more large or tiny files. Lower it (e.g. `16M`, `4M`) for
+        /// small vaults, or for vaults on slow storage (USB stick, SD
+        /// card) to make every save cheaper -- this only caps how many
+        /// files/chunks the vault can hold, not the data size of any
+        /// one file. `luksbox size` shows how full it is. Higher values are rejected here at the
         /// CLI boundary because the on-disk parser would also reject
         /// them. Stored in the header at create time and used unchanged
         /// on every later open; you cannot resize an existing vault.
@@ -585,6 +601,17 @@ enum Command {
         /// would reveal deletions).
         #[arg(long)]
         shrink: bool,
+        /// Change the size of the metadata region ("file list"), 64K to
+        /// 64M in steps of 64K: larger when it is filling up (the report
+        /// shows how full it is), smaller to make every save cheaper.
+        /// A vault file is rewritten next to itself and renamed over the
+        /// original, so it needs free space for that copy; a crash before
+        /// the rename leaves the vault as it was (with a detached header,
+        /// the next open finishes or undoes an interrupted resize). A
+        /// sync bundle changes in place and publishes it as a new commit.
+        /// Deniable vaults: `deniable-resize`.
+        #[arg(long, value_name = "BYTES")]
+        metadata_size: Option<String>,
     },
     /// Show container header / keyslot summary (no unlock required).
     Info {
@@ -667,7 +694,10 @@ enum Command {
         unlock: UnlockArgs,
         inner: String,
     },
-    /// Copy a local file into the container.
+    /// Copy a local file, or a folder with everything in it, into the
+    /// container. A folder goes in with one unlock and one save, so
+    /// moving many files is far faster than one `put` per file. Symbolic
+    /// links and special files in a folder are skipped (never followed).
     Put {
         path: PathBuf,
         #[command(flatten)]
@@ -675,7 +705,9 @@ enum Command {
         local: PathBuf,
         inner: String,
     },
-    /// Copy a file out of the container.
+    /// Copy a file, or a folder with everything in it, out of the
+    /// container. A folder is written as a new local folder (it must not
+    /// exist yet); files are created mode 0600 on Unix.
     Get {
         path: PathBuf,
         #[command(flatten)]
@@ -769,6 +801,13 @@ enum Command {
         /// Ignored for deniable vaults.
         #[arg(long)]
         shrink_on_close: bool,
+        /// macOS with FUSE-T 1.2.9 or later: refuse the `._*` files macOS
+        /// writes next to files that have extended attributes. Copying
+        /// such a file (any download, for example) into the vault with
+        /// `cp` or `ditto` then FAILS, and `cp` leaves an empty file:
+        /// clear them first with `xattr -c <file>`, or use `rsync`.
+        #[arg(long)]
+        no_apple_double: bool,
     },
     /// Subprocess-isolated mount helper. Reads a 32-byte
     /// MasterVolumeKey from stdin and uses it to open the vault
@@ -804,6 +843,9 @@ enum Command {
         /// As `luksbox mount --shrink-on-close`.
         #[arg(long)]
         shrink_on_close: bool,
+        /// As `luksbox mount --no-apple-double`.
+        #[arg(long)]
+        no_apple_double: bool,
         /// Where to mount the vault.
         mountpoint: PathBuf,
     },
@@ -927,6 +969,9 @@ enum Command {
         /// trade-off as the standard mount.
         #[arg(long)]
         sync: bool,
+        /// See `luksbox mount --no-apple-double`.
+        #[arg(long)]
+        no_apple_double: bool,
     },
     /// Open a deniable-header file and print the inner-header
     /// fields. Use to verify the header is openable with the supplied
@@ -997,6 +1042,76 @@ enum Command {
         /// advanced to the new header generation.
         #[arg(long)]
         anchor: Option<PathBuf>,
+    },
+    /// `size --metadata-size` for a deniable vault: change the size of its
+    /// metadata region ("file list"), 64K to 64M in steps of 64K. The data
+    /// area moves by the size difference (and a smaller region shrinks
+    /// the file): anyone who has an older copy of the file can see that it
+    /// changed shape, so `--data-moves-visibly` is required. Same cipher /
+    /// Argon2 / credential arguments as `deniable-info`.
+    #[command(name = "deniable-resize")]
+    DeniableResize {
+        path: PathBuf,
+        /// New size of the metadata region, e.g. `16M`.
+        #[arg(long, value_name = "BYTES")]
+        metadata_size: String,
+        /// Required: confirms that the change of shape may be seen by
+        /// anyone comparing the file with an older copy.
+        #[arg(long)]
+        data_moves_visibly: bool,
+        /// Cipher suite. Must match what was used at init.
+        #[arg(long, default_value = "aes")]
+        cipher: String,
+        /// Argon2id memory cost in KiB. Must match init.
+        #[arg(long, default_value_t = 262_144)]
+        argon2_m: u32,
+        /// Argon2id iteration count. Must match init.
+        #[arg(long, default_value_t = 3)]
+        argon2_t: u32,
+        /// Argon2id parallelism. Must match init.
+        #[arg(long, default_value_t = 4)]
+        argon2_p: u32,
+        /// Credential type. Must match init.
+        #[arg(long, default_value = "passphrase")]
+        credential: String,
+        /// `.kyber` seed file path (pq-* combos).
+        #[arg(long)]
+        kyber_path: Option<PathBuf>,
+        /// The vault's deniable anchor, verified before the resize and
+        /// moved on after it.
+        #[arg(long)]
+        anchor: Option<PathBuf>,
+    },
+    /// Rotate a deniable vault's master key: every chunk and the metadata
+    /// are re-encrypted under a new key, and the slot your passphrase
+    /// opens is re-wrapped with the same passphrase and Argon2id
+    /// settings. EVERY OTHER SLOT OF THE VAULT STOPS WORKING (rotation
+    /// keeps only the slots whose credentials it has, and a deniable
+    /// vault cannot show whether others exist): enroll them again after.
+    /// Passphrase slots only. Asks for the passphrase on the terminal.
+    #[command(name = "deniable-rotate")]
+    DeniableRotate {
+        path: PathBuf,
+        /// Cipher suite. Must match what was used at init.
+        #[arg(long, default_value = "aes")]
+        cipher: String,
+        /// Argon2id memory cost in KiB. Must match init.
+        #[arg(long, default_value_t = 262_144)]
+        argon2_m: u32,
+        /// Argon2id iteration count. Must match init.
+        #[arg(long, default_value_t = 3)]
+        argon2_t: u32,
+        /// Argon2id parallelism. Must match init.
+        #[arg(long, default_value_t = 4)]
+        argon2_p: u32,
+        /// The vault's deniable anchor, verified before the rotation and
+        /// re-bound to the new key.
+        #[arg(long)]
+        anchor: Option<PathBuf>,
+        /// Required: confirms that every other slot of the vault stops
+        /// working.
+        #[arg(long)]
+        other_slots_stop_working: bool,
     },
     /// Interactive wizard. Walks you through create / open / mount / keyslot
     /// management with prompts. Supports every option the regular subcommands
@@ -1217,6 +1332,53 @@ enum Command {
         #[arg(long)]
         report: Option<PathBuf>,
     },
+    /// Sync bundles: a vault kept as a folder in Dropbox, Google Drive,
+    /// OneDrive, iCloud Drive, Nextcloud or Syncthing (see
+    /// docs/CLOUD_SYNC_DESIGN.md). Every other command also accepts a
+    /// bundle folder in place of a .lbx file.
+    Sync {
+        #[command(subcommand)]
+        cmd: sync_cmd::SyncCommand,
+    },
+    /// Merge two copies of one vault, for example the "conflicted copy"
+    /// a sync client made of a .lbx:
+    /// `luksbox merge "vault (conflicted copy).lbx" vault.lbx -o merged.lbx`.
+    /// The result is a new file: THEIRS (the second file, the vault you
+    /// keep) with the changes of OURS applied; files changed in both are
+    /// kept twice ("name (conflict ...)"), nothing is dropped. The result
+    /// keeps THEIRS' keyslots, so both copies must be the same vault
+    /// under the same master key, and THEIRS' keyslot table must not be
+    /// older than OURS' (a revoked passphrase or key would come back).
+    /// The result must not be older than what this device's rollback
+    /// anchors saw (the automatic one of a vault in a cloud folder, or
+    /// --anchor): one of the copies at least as new, and THEIRS' keyslot
+    /// table not older. Anchors are only compared, never written.
+    Merge {
+        /// The copy whose changes are applied (for example the conflict
+        /// copy).
+        ours: PathBuf,
+        /// The vault you keep: the result starts from it, keyslots
+        /// included.
+        theirs: PathBuf,
+        /// The common ancestor, if you have it (a backup from before the
+        /// copies diverged). Without it the merge is a union.
+        #[arg(long)]
+        base: Option<PathBuf>,
+        /// The merged vault to create (must not exist).
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Name used in conflict copies (default: OURS's file name).
+        #[arg(long)]
+        label: Option<String>,
+        /// Merge even though the keyslot tables differ and neither is
+        /// known to be the newer (both changed since the copies split,
+        /// or headers older than v3): the result keeps THEIRS' keyslots,
+        /// so a passphrase or key removed in OURS opens it again.
+        #[arg(long)]
+        keep_theirs_keyslots: bool,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
 }
 
 /// True if this CPU has hardware AES acceleration (constant-time AES).
@@ -1336,16 +1498,64 @@ pub(crate) fn empty_passphrase_warning(prompt: &str) -> &'static str {
     }
 }
 
+/// Debug builds only: `LUKSBOX_TEST_FIDO2_MOCK=<64 hex digits>` replaces
+/// every FIDO2 device with a seeded software authenticator
+/// (`MockAuthenticator::seeded`), so the end-to-end tests and scenario
+/// scripts create and open FIDO2 vaults and sync bundles through the real
+/// commands and the wizard, across processes, with no key to touch.
+/// Compiled out of release binaries, like `LUKSBOX_TEST_FAST_KDF`: the
+/// environment of a shipped binary cannot swap the security key for a
+/// software one. Announced once on stderr whenever it is in effect.
 #[cfg(feature = "fido2-hardware")]
-pub(crate) fn make_fido2_authenticator() -> luksbox_fido2::HidAuthenticator {
-    let path = FIDO2_DEVICE_OVERRIDE.lock().ok().and_then(|g| g.clone());
-    match path {
-        Some(p) => luksbox_fido2::HidAuthenticator::with_device(p),
-        None => luksbox_fido2::HidAuthenticator::new(),
+pub(crate) fn test_fido2_mock_seed() -> Option<[u8; 32]> {
+    #[cfg(debug_assertions)]
+    {
+        static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let s = std::env::var("LUKSBOX_TEST_FIDO2_MOCK").ok()?;
+        let seed: [u8; 32] = match hex::decode(s.trim()).ok().and_then(|b| b.try_into().ok()) {
+            Some(seed) => seed,
+            None => {
+                eprintln!("warning: LUKSBOX_TEST_FIDO2_MOCK is not 64 hex digits; ignored");
+                return None;
+            }
+        };
+        if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "TEST MODE: software FIDO2 authenticator (LUKSBOX_TEST_FIDO2_MOCK, debug build)"
+            );
+        }
+        Some(seed)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
     }
 }
 
+/// What the software authenticator of [`test_fido2_mock_seed`] is called
+/// where a device list is shown.
+#[cfg(feature = "fido2-hardware")]
+pub(crate) const TEST_FIDO2_MOCK_LABEL: &str =
+    "software test authenticator (LUKSBOX_TEST_FIDO2_MOCK)";
+
+#[cfg(feature = "fido2-hardware")]
+pub(crate) fn make_fido2_authenticator() -> Box<dyn luksbox_fido2::Fido2Authenticator> {
+    if let Some(seed) = test_fido2_mock_seed() {
+        return Box::new(luksbox_fido2::MockAuthenticator::seeded(seed));
+    }
+    let path = FIDO2_DEVICE_OVERRIDE.lock().ok().and_then(|g| g.clone());
+    Box::new(match path {
+        Some(p) => luksbox_fido2::HidAuthenticator::with_device(p),
+        None => luksbox_fido2::HidAuthenticator::new(),
+    })
+}
+
 fn main() -> ExitCode {
+    // F10: secrets given through the environment leave it before
+    // anything else runs, so no process this one starts (a background
+    // mount's FUSE-T children, fusermount, a helper) inherits them.
+    // SAFETY: first statement of `main`, no other thread exists yet.
+    unsafe { secret_env::take_all() };
     // Process-wide RAM-secret hardening, applied before we touch any
     // keying material. Both calls are best-effort; mlock typically fails
     // for unprivileged users with low RLIMIT_MEMLOCK and we just warn.
@@ -1392,6 +1602,43 @@ fn command_touches_key_material(cmd: &Command) -> bool {
 }
 
 fn dispatch(cli: Cli) -> Result<()> {
+    refuse_bundles_where_unsupported(&cli.command)?;
+    let result = dispatch_inner(cli);
+    // A command that opened a sync bundle publishes what it saved (and
+    // merges concurrent commits) once it is done, even after an error
+    // in the command itself: what was saved is kept either way.
+    let published = sync_cmd::finish_active_session();
+    result.and(published)
+}
+
+/// Commands that work on the vault file itself (its bytes, its sidecar
+/// files, its in-place rotation) and have no sync-bundle equivalent yet.
+fn refuse_bundles_where_unsupported(cmd: &Command) -> Result<()> {
+    let (path, what): (&Path, &str) = match cmd {
+        Command::RotateMvk { path, .. } => (path, "rotate-mvk"),
+        Command::Panic { path, .. } => (path, "panic"),
+        Command::CleanupOrphans { path, .. } => (path, "cleanup-orphans"),
+        Command::MigrateToV3 { src, .. } => (src, "migrate-to-v3"),
+        Command::HeaderBackup { path, .. } => (path, "header-backup"),
+        Command::HeaderRestore { path, .. } => (path, "header-restore"),
+        Command::HeaderDump { path, .. } => (path, "header-dump"),
+        Command::Check { path, .. } => (path, "check (use `luksbox sync verify`)"),
+        Command::Extract { path, .. } => (path, "extract"),
+        Command::DeniableInit { path, .. }
+        | Command::DeniableMount { path, .. }
+        | Command::DeniableInfo { path, .. }
+        | Command::DeniableUpgradeHeader { path, .. }
+        | Command::DeniableResize { path, .. }
+        | Command::DeniableRotate { path, .. } => (path, "a deniable vault"),
+        Command::Enroll { path, kind, .. } if format!("{kind:?}").starts_with("HybridPq") => {
+            (path, "adding a post-quantum keyslot")
+        }
+        _ => return Ok(()),
+    };
+    sync_cmd::refuse_bundle(path, what)
+}
+
+fn dispatch_inner(cli: Cli) -> Result<()> {
     // Stash the global --fido2-device path so make_fido2_authenticator
     // (used inside every FIDO2-touching subcommand below) binds to
     // the right authenticator. Independent of which subcommand runs.
@@ -1418,6 +1665,18 @@ fn dispatch(cli: Cli) -> Result<()> {
             header_v3,
             header_v2,
         } => {
+            // `<folder>.lbxs`: a sync bundle, built as a vault in a private
+            // staging folder and then converted (see `BundleStaging`).
+            let bundle = sync_cmd::is_bundle_name(&path);
+            if bundle {
+                refuse_for_new_bundle(
+                    header.is_some(),
+                    anchor.is_some(),
+                    max_size.is_some(),
+                    format,
+                    header_v2,
+                )?;
+            }
             let header_v3 = resolve_header_v3(header_v3, header_v2, format)?;
             // Round 9G: if --kdf-target-time was supplied, calibrate
             // params on this CPU; otherwise resolve from the static
@@ -1443,8 +1702,17 @@ fn dispatch(cli: Cli) -> Result<()> {
                 Some(s) => check_new_vault_max_size(&path, s, resolved_metadata_size, format)?,
                 None => 0,
             };
+            // Dropped (the staging folder removed) after `cmd_create`,
+            // which closes the staging vault first.
+            let staging = if bundle {
+                Some(sync_cmd::BundleStaging::new(&path)?)
+            } else {
+                None
+            };
             cmd_create(
-                &path,
+                staging
+                    .as_ref()
+                    .map_or(path.as_path(), |s| s.vault.as_path()),
                 &cipher,
                 kind,
                 header.as_deref(),
@@ -1457,15 +1725,41 @@ fn dispatch(cli: Cli) -> Result<()> {
                 max_size,
                 format,
                 header_v3,
+                staging.as_ref().map(|s| s.dest.as_path()),
             )
         }
         Command::Info { path, header } => cmd_info(&path, header.as_deref()),
+        Command::Sync { cmd } => sync_cmd::cmd_sync(cmd),
+        Command::Merge {
+            ours,
+            theirs,
+            base,
+            output,
+            label,
+            keep_theirs_keyslots,
+            unlock,
+        } => sync_cmd::cmd_merge(
+            &ours,
+            &theirs,
+            base.as_deref(),
+            &output,
+            label,
+            keep_theirs_keyslots,
+            &unlock,
+        ),
         Command::Size {
             path,
             unlock,
             max,
             shrink,
-        } => cmd_size(&path, &unlock, max.as_deref(), shrink),
+            metadata_size,
+        } => cmd_size(
+            &path,
+            &unlock,
+            max.as_deref(),
+            shrink,
+            metadata_size.as_deref(),
+        ),
         Command::Enroll {
             kind, kdf: Some(_), ..
         } if !kind.has_passphrase_factor() => Err(cli_err!(
@@ -1608,15 +1902,19 @@ fn dispatch(cli: Cli) -> Result<()> {
             private_mount,
             sync,
             shrink_on_close,
-        } => cmd_mount(
-            &path,
-            &unlock,
-            foreground,
-            mountpoint.as_deref(),
-            private_mount,
-            sync,
-            shrink_on_close,
-        ),
+            no_apple_double,
+        } => {
+            apply_no_apple_double(no_apple_double);
+            cmd_mount(
+                &path,
+                &unlock,
+                foreground,
+                mountpoint.as_deref(),
+                private_mount,
+                sync,
+                shrink_on_close,
+            )
+        }
         Command::MountFuseTHelper {
             vault,
             header,
@@ -1625,15 +1923,19 @@ fn dispatch(cli: Cli) -> Result<()> {
             report_ready,
             shrink_on_close,
             mountpoint,
-        } => cmd_mount_fuse_t_helper(
-            &vault,
-            header.as_deref(),
-            anchor.as_deref(),
-            sync,
-            report_ready,
-            shrink_on_close,
-            &mountpoint,
-        ),
+            no_apple_double,
+        } => {
+            apply_no_apple_double(no_apple_double);
+            cmd_mount_fuse_t_helper(
+                &vault,
+                header.as_deref(),
+                anchor.as_deref(),
+                sync,
+                report_ready,
+                shrink_on_close,
+                &mountpoint,
+            )
+        }
         Command::Umount { mountpoint } => cmd_umount(&mountpoint),
         Command::DeniableInit {
             path,
@@ -1671,19 +1973,23 @@ fn dispatch(cli: Cli) -> Result<()> {
             anchor,
             mountpoint,
             sync,
-        } => cmd_deniable_mount(
-            &path,
-            &cipher,
-            argon2_m,
-            argon2_t,
-            argon2_p,
-            &credential,
-            kyber_path.as_deref(),
-            foreground,
-            anchor.as_deref(),
-            &mountpoint,
-            sync,
-        ),
+            no_apple_double,
+        } => {
+            apply_no_apple_double(no_apple_double);
+            cmd_deniable_mount(
+                &path,
+                &cipher,
+                argon2_m,
+                argon2_t,
+                argon2_p,
+                &credential,
+                kyber_path.as_deref(),
+                foreground,
+                anchor.as_deref(),
+                &mountpoint,
+                sync,
+            )
+        }
         Command::DeniableInfo {
             path,
             cipher,
@@ -1702,6 +2008,21 @@ fn dispatch(cli: Cli) -> Result<()> {
             kyber_path.as_deref(),
         ),
         Command::UpgradeHeader { path, unlock } => cmd_upgrade_header(&path, &unlock),
+        Command::DeniableRotate {
+            path,
+            cipher,
+            argon2_m,
+            argon2_t,
+            argon2_p,
+            anchor,
+            other_slots_stop_working,
+        } => deniable_rotate(
+            &path,
+            parse_deniable_cipher(&cipher)?,
+            parse_deniable_argon2(argon2_m, argon2_t, argon2_p)?,
+            anchor.as_deref(),
+            other_slots_stop_working,
+        ),
         Command::DeniableUpgradeHeader {
             path,
             cipher,
@@ -1717,6 +2038,26 @@ fn dispatch(cli: Cli) -> Result<()> {
             argon2_m,
             argon2_t,
             argon2_p,
+            &credential,
+            kyber_path.as_deref(),
+            anchor.as_deref(),
+        ),
+        Command::DeniableResize {
+            path,
+            metadata_size,
+            data_moves_visibly,
+            cipher,
+            argon2_m,
+            argon2_t,
+            argon2_p,
+            credential,
+            kyber_path,
+            anchor,
+        } => cmd_deniable_resize(
+            &path,
+            &metadata_size,
+            data_moves_visibly,
+            (&cipher, argon2_m, argon2_t, argon2_p),
             &credential,
             kyber_path.as_deref(),
             anchor.as_deref(),
@@ -2396,6 +2737,15 @@ fn cmd_extract(
     // forensic recovery path).
     let hide_size = vfs.container().header.hide_size_header();
     let data_offset = vfs.container().data_offset();
+    // The file's real length: the inode's, or in hide-size mode the one
+    // chunk 0 records (readable unless chunk 0 itself is damaged). The
+    // output used to keep the hide-size padding even when every chunk
+    // was fine, so a recovered file was not the file that was stored.
+    let real_size = if hide_size {
+        vfs.stat(id).ok().map(|s| s.size)
+    } else {
+        Some(stored_size)
+    };
 
     let mut dst = luksbox_core::file_util::secure_create_or_truncate(local)
         .map_err(|e| format!("creating {}: {e}", local.display()))?;
@@ -2455,10 +2805,17 @@ fn cmd_extract(
     // hide-size mode the stored_size is the padded chunk capacity, so
     // truncating to it is a no-op and we leak the hide-size padding,
     // which is acceptable in this mode for the recovery path).
-    if !hide_size && stored_size < bytes_written {
-        dst.set_len(stored_size)
-            .map_err(|e| format!("truncating {} to {}: {e}", local.display(), stored_size))?;
-        bytes_written = stored_size;
+    if let Some(real) = real_size
+        && real < bytes_written
+    {
+        dst.set_len(real)
+            .map_err(|e| format!("truncating {} to {}: {e}", local.display(), real))?;
+        bytes_written = real;
+    } else if hide_size && real_size.is_none() {
+        eprintln!(
+            "note: chunk 0 holds this file's real size and could not be read; the output \
+             keeps the padding (zeros) after the content"
+        );
     }
     dst.flush()
         .map_err(|e| format!("flushing {}: {e}", local.display()))?;
@@ -2500,6 +2857,10 @@ fn cmd_extract(
 
 #[cfg(feature = "fido2-hardware")]
 fn cmd_list_fido2_devices() -> Result<()> {
+    if test_fido2_mock_seed().is_some() {
+        println!("{TEST_FIDO2_MOCK_LABEL}");
+        return Ok(());
+    }
     let devices = luksbox_fido2::HidAuthenticator::detect_all()
         .map_err(|e| format!("libfido2 enumeration failed: {e}"))?;
     if devices.is_empty() {
@@ -2748,29 +3109,79 @@ fn read_passphrase_from_stdin_pipe() -> io::Result<Zeroizing<String>> {
 /// precedence bug. An empty/closed stdin pipe (`Command::output()`
 /// auto-pipes but writes nothing, the common test pattern) falls
 /// through to the env var so existing harnesses keep working.
-fn read_passphrase(prompt: &str) -> io::Result<Zeroizing<String>> {
+/// The passphrase piped on stdin, if stdin is not a terminal and one is
+/// there. With a passphrase environment variable set (`env_set`), stdin
+/// is only read if it already holds data or is closed: an idle pipe that
+/// stays open (an `ssh` session, a CI step, the `while read` loop of a
+/// script) used to block the command forever waiting for a line that was
+/// never coming, although the variable was there to use, and inside a
+/// loop it consumed the loop's own input. Without the variable, piping
+/// the passphrase stays the documented way, so the read blocks as before.
+fn piped_passphrase(env_set: bool) -> io::Result<Option<Zeroizing<String>>> {
     use std::io::IsTerminal;
-    let env_set = std::env::var_os("LUKSBOX_PASSPHRASE").is_some();
-    if !io::stdin().is_terminal() {
-        let piped = read_passphrase_from_stdin_pipe()?;
-        if !piped.is_empty() {
-            if env_set {
-                return Err(io::Error::other(
-                    "ambiguous passphrase source: both stdin pipe and \
-                     LUKSBOX_PASSPHRASE are providing input. Unset \
-                     one to disambiguate (the env var is visible via \
-                     /proc/<pid>/environ, the pipe is not).",
-                ));
+    if io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    if env_set && !stdin_ready(PIPED_PASSPHRASE_GRACE_MS) {
+        return Ok(None);
+    }
+    let piped = read_passphrase_from_stdin_pipe()?;
+    Ok((!piped.is_empty()).then_some(piped))
+}
+
+/// How long a command with `LUKSBOX_PASSPHRASE` set waits for a
+/// passphrase on a stdin pipe before using the variable instead.
+const PIPED_PASSPHRASE_GRACE_MS: i32 = 200;
+
+/// Whether stdin has data to read, or is at end of file, within
+/// `timeout_ms`. Non-Unix: always true (the previous, blocking behaviour).
+fn stdin_ready(timeout_ms: i32) -> bool {
+    #[cfg(unix)]
+    {
+        let mut pfd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: one valid pollfd for this process's fd 0.
+            let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if r >= 0 {
+                return r > 0;
             }
-            return Ok(piped);
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                // Cannot tell: read as before.
+                return true;
+            }
         }
-        // Empty pipe (e.g. `Command::output()` with no write to
-        // child.stdin) - fall through to env var / prompt.
     }
-    if let Ok(p) = std::env::var("LUKSBOX_PASSPHRASE") {
-        return Ok(Zeroizing::new(p));
+    #[cfg(not(unix))]
+    {
+        let _ = timeout_ms;
+        true
     }
-    Ok(Zeroizing::new(rpassword::prompt_password(prompt)?))
+}
+
+fn read_passphrase(prompt: &str) -> io::Result<Zeroizing<String>> {
+    let env_set = secret_env::is_set("LUKSBOX_PASSPHRASE");
+    if let Some(piped) = piped_passphrase(env_set)? {
+        if env_set {
+            return Err(io::Error::other(
+                "ambiguous passphrase source: both stdin pipe and \
+                 LUKSBOX_PASSPHRASE are providing input. Unset \
+                 one to disambiguate (the env var is visible via \
+                 /proc/<pid>/environ, the pipe is not), or run the \
+                 command with `< /dev/null` when its stdin carries \
+                 other data (a `while read` loop).",
+            ));
+        }
+        return Ok(piped);
+    }
+    // An empty or idle pipe falls through to the env var / prompt.
+    if let Some(p) = secret_env::var("LUKSBOX_PASSPHRASE") {
+        return Ok(p);
+    }
+    Ok(Zeroizing::new(prompt_password_tty(prompt)?))
 }
 
 /// Round 12 follow-up: explicit empty-passphrase confirmation in
@@ -2800,28 +3211,25 @@ fn read_passphrase_confirmed(prompt: &str, purpose: NewSecretFor) -> io::Result<
     // takes precedence over `LUKSBOX_PASSPHRASE` when both env vars
     // are set; same ambiguity guard fires when real bytes arrive on
     // the pipe AND any of the recognised env vars is set.
-    use std::io::IsTerminal;
-    let env_set = std::env::var_os("LUKSBOX_NEW_PASSPHRASE").is_some()
-        || std::env::var_os("LUKSBOX_PASSPHRASE").is_some();
-    if !io::stdin().is_terminal() {
-        let piped = read_passphrase_from_stdin_pipe()?;
-        if !piped.is_empty() {
-            if env_set {
-                return Err(io::Error::other(
-                    "ambiguous passphrase source: both stdin pipe and \
-                     LUKSBOX_NEW_PASSPHRASE or LUKSBOX_PASSPHRASE \
-                     are providing input. Unset the env var(s) or \
-                     close stdin to disambiguate.",
-                ));
-            }
-            return Ok(piped);
+    let env_set =
+        secret_env::is_set("LUKSBOX_NEW_PASSPHRASE") || secret_env::is_set("LUKSBOX_PASSPHRASE");
+    if let Some(piped) = piped_passphrase(env_set)? {
+        if env_set {
+            return Err(io::Error::other(
+                "ambiguous passphrase source: both stdin pipe and \
+                 LUKSBOX_NEW_PASSPHRASE or LUKSBOX_PASSPHRASE \
+                 are providing input. Unset the env var(s), or run \
+                 the command with `< /dev/null` when its stdin \
+                 carries other data (a `while read` loop).",
+            ));
         }
+        return Ok(piped);
     }
-    if let Ok(p) = std::env::var("LUKSBOX_NEW_PASSPHRASE") {
-        return Ok(Zeroizing::new(p));
+    // An empty or idle pipe falls through to the env var / prompt.
+    if let Some(p) = secret_env::var("LUKSBOX_NEW_PASSPHRASE") {
+        return Ok(p);
     }
-    if let Ok(p) = std::env::var("LUKSBOX_PASSPHRASE") {
-        let p = Zeroizing::new(p);
+    if let Some(p) = secret_env::var("LUKSBOX_PASSPHRASE") {
         match purpose {
             NewSecretFor::FreshVault => return Ok(p),
             NewSecretFor::ExistingVault => {
@@ -2835,8 +3243,8 @@ fn read_passphrase_confirmed(prompt: &str, purpose: NewSecretFor) -> io::Result<
         }
     }
     loop {
-        let a = Zeroizing::new(rpassword::prompt_password(prompt)?);
-        let b = Zeroizing::new(rpassword::prompt_password("confirm: ")?);
+        let a = Zeroizing::new(prompt_password_tty(prompt)?);
+        let b = Zeroizing::new(prompt_password_tty("confirm: ")?);
         if *a != *b {
             eprintln!("passphrases do not match, try again");
             continue;
@@ -2976,16 +3384,34 @@ fn inherited_kdf_params(header: &Header, replacing: Option<usize>) -> Option<Arg
         .max_by_key(passphrase::kdf_work)
 }
 
+/// A new TPM PIN at enroll: `LUKSBOX_TPM_PIN` for scripts, otherwise the
+/// terminal, twice (a typo would lock the slot for good).
+#[cfg(feature = "fido2-hardware")]
+#[allow(dead_code)]
+fn read_new_tpm_pin() -> io::Result<Zeroizing<String>> {
+    if let Some(p) = secret_env::var("LUKSBOX_TPM_PIN") {
+        return Ok(p);
+    }
+    loop {
+        let a = Zeroizing::new(prompt_password_tty("TPM PIN: ")?);
+        let b = Zeroizing::new(prompt_password_tty("confirm: ")?);
+        if *a == *b {
+            return Ok(a);
+        }
+        eprintln!("PINs do not match, try again");
+    }
+}
+
 /// Read a TPM PIN at unlock. `LUKSBOX_TPM_PIN` for scripts, otherwise
 /// the terminal. Deliberately not `read_passphrase`: a piped vault
 /// passphrase or `LUKSBOX_PASSPHRASE` must not be presented to the TPM,
 /// where every wrong PIN counts toward the dictionary-attack lockout.
 #[cfg(feature = "fido2-hardware")]
 fn read_tpm_pin(prompt: &str) -> io::Result<Zeroizing<String>> {
-    if let Ok(p) = std::env::var("LUKSBOX_TPM_PIN") {
-        return Ok(Zeroizing::new(p));
+    if let Some(p) = secret_env::var("LUKSBOX_TPM_PIN") {
+        return Ok(p);
     }
-    Ok(Zeroizing::new(rpassword::prompt_password(prompt)?))
+    Ok(Zeroizing::new(prompt_password_tty(prompt)?))
 }
 
 /// The `.kyber` seed-file passphrase for the hybrid unlocks that ask for
@@ -2994,20 +3420,34 @@ fn read_tpm_pin(prompt: &str) -> io::Result<Zeroizing<String>> {
 /// passphrase sources.
 #[cfg(feature = "fido2-hardware")]
 fn read_hybrid_seed_passphrase() -> io::Result<Zeroizing<String>> {
-    if let Ok(p) = std::env::var("LUKSBOX_SEED_PASSPHRASE") {
-        return Ok(Zeroizing::new(p));
+    if let Some(p) = secret_env::var("LUKSBOX_SEED_PASSPHRASE") {
+        return Ok(p);
     }
     read_passphrase(".kyber seed-file passphrase: ")
+}
+
+/// The passphrase of a NEW `.kyber` seed file (create or enroll of a
+/// hybrid FIDO2 / TPM / Secure Enclave kind): `LUKSBOX_SEED_PASSPHRASE`
+/// when set, the variable the hybrid unlocks read it from, so a script
+/// that sets it can open what it made (it used to write the seed under
+/// `LUKSBOX_NEW_PASSPHRASE` and then fail to read it back); otherwise
+/// asked with confirmation like any new passphrase.
+#[cfg(feature = "fido2-hardware")]
+fn read_new_seed_passphrase(prompt: &str, for_: NewSecretFor) -> io::Result<Zeroizing<String>> {
+    if let Some(p) = secret_env::var("LUKSBOX_SEED_PASSPHRASE") {
+        return Ok(p);
+    }
+    read_passphrase_confirmed(prompt, for_)
 }
 
 /// The `.kyber` seed-file passphrase when it differs from the slot
 /// passphrase. `LUKSBOX_SEED_PASSPHRASE` for scripts, otherwise the
 /// terminal.
 fn read_seed_passphrase() -> io::Result<Zeroizing<String>> {
-    if let Ok(p) = std::env::var("LUKSBOX_SEED_PASSPHRASE") {
-        return Ok(Zeroizing::new(p));
+    if let Some(p) = secret_env::var("LUKSBOX_SEED_PASSPHRASE") {
+        return Ok(p);
     }
-    Ok(Zeroizing::new(rpassword::prompt_password(
+    Ok(Zeroizing::new(prompt_password_tty(
         ".kyber seed-file passphrase (differs from the slot passphrase): ",
     )?))
 }
@@ -3016,10 +3456,10 @@ fn read_seed_passphrase() -> io::Result<Zeroizing<String>> {
 /// scripts, otherwise the terminal). No terminal reads as "none".
 #[cfg(feature = "fido2-hardware")]
 fn read_optional_slot_passphrase(prompt: &str) -> Zeroizing<String> {
-    if let Ok(p) = std::env::var("LUKSBOX_SLOT_PASSPHRASE") {
-        return Zeroizing::new(p);
+    if let Some(p) = secret_env::var("LUKSBOX_SLOT_PASSPHRASE") {
+        return p;
     }
-    Zeroizing::new(rpassword::prompt_password(prompt).unwrap_or_default())
+    Zeroizing::new(prompt_password_tty(prompt).unwrap_or_default())
 }
 
 /// Decrypt the `.kyber` seed with the slot passphrase, the usual setup
@@ -3056,10 +3496,10 @@ fn read_fido2_pin() -> io::Result<Zeroizing<String>> {
     if cfg!(target_os = "windows") {
         return Ok(Zeroizing::new(String::new()));
     }
-    if let Ok(p) = std::env::var("LUKSBOX_FIDO2_PIN") {
-        return Ok(Zeroizing::new(p));
+    if let Some(p) = secret_env::var("LUKSBOX_FIDO2_PIN") {
+        return Ok(p);
     }
-    Ok(Zeroizing::new(rpassword::prompt_password("FIDO2 PIN: ")?))
+    Ok(Zeroizing::new(prompt_password_tty("FIDO2 PIN: ")?))
 }
 
 /// Salt-prehash conventions to try, in order, when unlocking a FIDO2
@@ -3083,7 +3523,7 @@ fn fido2_salt_conventions(declared_prehash: bool) -> Vec<bool> {
 
 fn open_container_passphrase(path: &Path, header_path: Option<&Path>) -> Result<Container> {
     let pw = read_passphrase("passphrase: ")?;
-    Ok(Container::open(
+    Ok(crate::sync_cmd::open_with_material(
         path,
         header_path,
         UnlockMaterial::Passphrase(pw.as_bytes()),
@@ -3097,9 +3537,16 @@ fn open_container_passphrase(path: &Path, header_path: Option<&Path>) -> Result<
 /// header generation, and an anchored open refuses a rolled-back
 /// header before any of them runs (R15-D1).
 fn open_container(path: &Path, unlock: &UnlockArgs) -> Result<Container> {
+    if unlock.anchor.is_some() && sync_cmd::is_bundle(path) {
+        return Err(cli_err!(
+            "--anchor is for .lbx files; a sync bundle keeps its own rollback state on each device"
+        ));
+    }
     let mut cont = open_container_unanchored(path, unlock)?;
     if let Some(ap) = unlock.anchor.as_deref() {
         cont.set_anchor(Some(ap.to_path_buf()))?;
+    } else {
+        sync_cmd::attach_auto_anchor(&mut cont)?;
     }
     Ok(cont)
 }
@@ -3116,10 +3563,7 @@ fn open_container_unanchored(path: &Path, unlock: &UnlockArgs) -> Result<Contain
         //   --fido2      > hybrid-pq-fido2
         //   default      > hybrid-pq-passphrase
         let header_src = unlock.header.as_deref().unwrap_or(path);
-        let mut f = luksbox_core::file_util::open_existing_read_no_follow_policy(header_src)?;
-        let mut buf = [0u8; HEADER_SIZE];
-        f.read_exact(&mut buf)?;
-        drop(f);
+        let buf = crate::sync_cmd::read_header_src(header_src, path)?;
         let header = Header::from_bytes(&buf)?;
         let has_fido_hybrid = header.keyslots.iter().any(|s| s.kind.is_hybrid_pq_fido2());
         let has_pp_hybrid = header
@@ -3183,11 +3627,8 @@ fn open_container_unanchored(path: &Path, unlock: &UnlockArgs) -> Result<Contain
         // to pass. Same UX pattern as the wizard, which auto-routes
         // by inspecting the header.
         let header_src = unlock.header.as_deref().unwrap_or(path);
-        if let Ok(mut f) = luksbox_core::file_util::open_existing_read_no_follow_policy(header_src)
-        {
-            let mut buf = [0u8; HEADER_SIZE];
-            if f.read_exact(&mut buf).is_ok() {
-                drop(f);
+        if let Ok(buf) = crate::sync_cmd::read_header_src(header_src, path) {
+            {
                 if let Ok(header) = Header::from_bytes(&buf) {
                     let has_pp = header
                         .keyslots
@@ -3306,10 +3747,7 @@ fn open_container_hybrid_pq_fido2(
     use luksbox_pq::seed_file;
 
     let header_src = header_path.unwrap_or(path);
-    let mut f = luksbox_core::file_util::open_existing_read_no_follow_policy(header_src)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes)?;
-    drop(f);
+    let header_bytes = crate::sync_cmd::read_header_src(header_src, path)?;
     let header = Header::from_bytes(&header_bytes)?;
 
     let pin = read_fido2_pin()?;
@@ -3318,7 +3756,7 @@ fn open_container_hybrid_pq_fido2(
         .map_err(|e| format!("read kyber seed: {e}"))?;
 
     let sidecar_path = hybrid_sidecar::sidecar_path(path);
-    let bundle = hybrid_sidecar::read_bundle(&sidecar_path)
+    let bundle = crate::sync_cmd::read_hybrid_sidecar(path, &sidecar_path)
         .map_err(|e| format!("read hybrid sidecar at {}: {e}", sidecar_path.display()))?;
     // v3 binding check: detect cross-vault sidecar swap BEFORE
     // decap+AEAD. v1/v2 sidecars (no binding) skip the check
@@ -3376,7 +3814,7 @@ fn open_container_hybrid_pq_fido2(
         |i, hmac_secret| {
             let (slot_idx, slot, pq_shared) = &slots[i];
             let open = |passphrase: Option<&[u8]>| {
-                Container::open(
+                crate::sync_cmd::open_with_material(
                     path,
                     header_path,
                     UnlockMaterial::HybridPqFido2 {
@@ -3437,7 +3875,7 @@ fn open_container_hybrid_pq(
     // against the .lbx's `header_salt`, catching cross-vault sidecar
     // swaps before decap. v1/v2 sidecars pass through; downstream
     // AEAD still catches tampering there.
-    let entries = hybrid_sidecar::read_for_vault(&sidecar_path, path, header_path)
+    let entries = crate::sync_cmd::read_hybrid_for_vault(&sidecar_path, path, header_path)
         .map_err(|e| format!("read hybrid sidecar at {}: {e}", sidecar_path.display()))?;
     if entries.is_empty() {
         return Err("hybrid sidecar exists but contains no entries".into());
@@ -3460,7 +3898,7 @@ fn open_container_hybrid_pq(
                 continue;
             }
         };
-        match Container::open(
+        match crate::sync_cmd::open_with_material(
             path,
             header_path,
             UnlockMaterial::HybridPqPassphrase {
@@ -3480,9 +3918,18 @@ fn open_container_hybrid_pq(
 fn open_vfs(path: &Path, unlock: &UnlockArgs) -> Result<Vfs> {
     let cont = open_container(path, unlock)?;
     let trusted_anchor_gen = cont.anchored_metadata_generation();
-    let vfs = Vfs::open(cont)?;
-    check_anchor_generation(trusted_anchor_gen, &vfs)?;
+    let mut vfs = Vfs::open(cont)?;
+    check_vault_anchor(trusted_anchor_gen, &mut vfs)?;
     Ok(vfs)
+}
+
+/// `check_anchor_generation`, or for the automatic anchor of a vault in
+/// a cloud folder its own rules (a newer vault moves it forward).
+fn check_vault_anchor(trusted_anchor_gen: Option<u64>, vfs: &mut Vfs) -> Result<()> {
+    if sync_cmd::is_auto_anchor(vfs.container()) {
+        return sync_cmd::settle_auto_anchor(vfs);
+    }
+    check_anchor_generation(trusted_anchor_gen, vfs)
 }
 
 /// Compare the anchor's trusted metadata generation with the opened
@@ -3525,6 +3972,35 @@ fn check_anchor_generation(trusted_anchor_gen: Option<u64>, vfs: &Vfs) -> Result
 /// v2 with `--header-v2` or with the legacy `--format v2` (whose point is
 /// readability by old binaries, which v3 would defeat). An explicit
 /// `--header-v3` with `--format v2` is a contradiction and refused.
+/// The `luksbox create` options a sync bundle has no use for, refused
+/// before anything is asked or made: a bundle keeps its header in the
+/// folder, detects rollback itself (the anchor of a cloud-folder vault),
+/// has no maximum size, and needs the v3 formats.
+fn refuse_for_new_bundle(
+    header: bool,
+    anchor: bool,
+    max_size: bool,
+    format: VaultFormatArg,
+    header_v2: bool,
+) -> Result<()> {
+    let what = if header {
+        "--header (a sync bundle keeps its header in the folder)"
+    } else if anchor {
+        "--anchor (a sync bundle detects rollback itself)"
+    } else if max_size {
+        "--max-size (a sync bundle has no maximum size)"
+    } else if matches!(format, VaultFormatArg::V2) || header_v2 {
+        "the v2 formats (a sync bundle needs format v3 and header format v3)"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "{what} is for .lbx files; leave it out to create a sync bundle, or create a .lbx \
+         and convert it with `luksbox sync convert`"
+    )
+    .into())
+}
+
 fn resolve_header_v3(explicit_v3: bool, explicit_v2: bool, format: VaultFormatArg) -> Result<bool> {
     let legacy = matches!(format, VaultFormatArg::V2);
     if explicit_v3 && legacy {
@@ -3602,6 +4078,73 @@ fn cmd_upgrade_header(path: &Path, unlock: &UnlockArgs) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `deniable-rotate`, also behind the wizard's menu entry. The open
+/// proves that this passphrase and these Argon2id settings unlock a
+/// passphrase slot; the rotation re-wraps that slot with the same
+/// values, so the vault opens exactly as before, and nothing is changed
+/// when the open fails. Every other slot gets random bytes.
+pub(crate) fn deniable_rotate(
+    path: &Path,
+    cipher: luksbox_core::CipherSuite,
+    argon2: luksbox_core::Argon2idParams,
+    anchor: Option<&Path>,
+    other_slots_stop_working: bool,
+) -> Result<()> {
+    use luksbox_core::deniable::{DeniableCredential, DeniableKindTag};
+    if !other_slots_stop_working {
+        return Err(cli_err!(
+            "a rotation keeps only the slot your passphrase opens: every other slot of this \
+             vault (another passphrase, a backup, a security key, a second person) stops \
+             working and must be enrolled again, and LUKSbox cannot tell whether such slots \
+             exist. Rerun with --other-slots-stop-working to go ahead"
+        ));
+    }
+    let pass = zeroize::Zeroizing::new(prompt_password_tty("Passphrase: ")?);
+    let cred = DeniableCredential::Passphrase {
+        passphrase: pass.as_bytes(),
+        argon2,
+    };
+    let envelope = Container::try_open_envelope_v2_deniable(
+        path,
+        None,
+        &cred,
+        cipher,
+        Some(DeniableKindTag::Passphrase),
+    )?;
+    if envelope.payload().kind != DeniableKindTag::Passphrase {
+        return Err(cli_err!(
+            "this passphrase opens a slot that also needs another factor; deniable-rotate \
+             (and the GUI rotation) handle passphrase-only slots"
+        ));
+    }
+    let mut container = Container::complete_open_v2_deniable(envelope, &cred)?;
+    if let Some(ap) = anchor {
+        container.set_anchor(Some(ap.to_path_buf()))?;
+    }
+    let trusted_anchor_gen = container.anchored_metadata_generation();
+    let slot_idx = container
+        .deniable_unlocked_slot()
+        .ok_or("the deniable open did not report its slot")?;
+    let mut vfs = Vfs::open(container)?;
+    check_anchor_generation(trusted_anchor_gen, &vfs)?;
+    vfs.rotate_mvk_deniable(vec![luksbox_vfs::DeniableRotationCredential {
+        slot_idx,
+        kind: DeniableKindTag::Passphrase,
+        passphrase: zeroize::Zeroizing::new(pass.as_bytes().to_vec()),
+        argon2,
+        material: luksbox_format::deniable_header::DeniableMaterial::passphrase_only(),
+        hmac_secret_output: None,
+        unsealed: None,
+        mlkem_shared: None,
+    }])?;
+    drop(vfs.close()?);
+    println!(
+        "OK master key rotated; slot {slot_idx} keeps the same passphrase and Argon2id \
+         settings, every other slot of this vault no longer opens it"
+    );
+    Ok(())
+}
+
 fn cmd_deniable_upgrade_header(
     path: &Path,
     cipher: &str,
@@ -3633,16 +4176,78 @@ fn cmd_deniable_upgrade_header(
     Ok(())
 }
 
+fn cmd_deniable_resize(
+    path: &Path,
+    metadata_size: &str,
+    data_moves_visibly: bool,
+    (cipher, m, t, p): (&str, u32, u32, u32),
+    credential: &str,
+    kyber_path: Option<&Path>,
+    anchor: Option<&Path>,
+) -> Result<()> {
+    if !data_moves_visibly {
+        return Err(cli_err!(
+            "resizing a deniable vault moves its data by the size difference (and a smaller \
+             region shrinks the file): anyone who has an older copy of the file (backups, sync \
+             history, disk images) can see that it changed shape. Rerun with \
+             --data-moves-visibly to go ahead"
+        ));
+    }
+    deniable_resize(
+        path,
+        parse_byte_size(metadata_size)?,
+        parse_deniable_cipher(cipher)?,
+        parse_deniable_argon2(m, t, p)?,
+        credential,
+        kyber_path,
+        anchor,
+    )
+}
+
+/// Open a deniable vault (asking for its secrets on the terminal) and
+/// resize its metadata region; the caller has the user's acknowledgment.
+pub(crate) fn deniable_resize(
+    path: &Path,
+    bytes: u64,
+    cipher: luksbox_core::CipherSuite,
+    argon2: luksbox_core::Argon2idParams,
+    credential: &str,
+    kyber_path: Option<&Path>,
+    anchor: Option<&Path>,
+) -> Result<()> {
+    let cred = parse_cli_den_cred(credential)?;
+    let mut container = cli_open_deniable_v2(path, cipher, argon2, cred, kyber_path)?;
+    if let Some(ap) = anchor {
+        container.set_anchor(Some(ap.to_path_buf()))?;
+    }
+    let trusted_anchor_gen = container.anchored_metadata_generation();
+    let mut vfs = Vfs::open(container)?;
+    check_anchor_generation(trusted_anchor_gen, &vfs)?;
+    let old = vfs.container().header.metadata_size;
+    vfs.resize_metadata_region_allow_deniable(bytes)?;
+    drop(vfs.close()?);
+    if bytes == old {
+        println!(
+            "OK the file list region is already {}",
+            luksbox_core::size::format_size(old)
+        );
+    } else {
+        println!(
+            "OK file list region resized from {} to {}",
+            luksbox_core::size::format_size(old),
+            luksbox_core::size::format_size(bytes)
+        );
+    }
+    Ok(())
+}
+
 #[cfg(feature = "fido2-hardware")]
 fn open_container_fido2(path: &Path, header_path: Option<&Path>) -> Result<Container> {
     use luksbox_fido2::{Fido2Authenticator, RP_ID};
 
     // Read header (from sidecar if --header given, else from vault file).
     let header_src = header_path.unwrap_or(path);
-    let mut f = luksbox_core::file_util::open_existing_read_no_follow_policy(header_src)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes)?;
-    drop(f);
+    let header_bytes = crate::sync_cmd::read_header_src(header_src, path)?;
     let header = Header::from_bytes(&header_bytes)?;
 
     let pin = read_fido2_pin()?;
@@ -3715,7 +4320,7 @@ fn open_container_fido2(path: &Path, header_path: Option<&Path>) -> Result<Conta
         // still fails (e.g. a legacy-convention slot on Windows), drop
         // the slot from the candidate set and re-assert the rest.
         let slot = candidates.remove(idx);
-        match Container::open(
+        match crate::sync_cmd::open_with_material(
             path,
             header_path,
             UnlockMaterial::Fido2 {
@@ -3756,10 +4361,7 @@ fn open_container_tpm2(path: &Path, header_path: Option<&Path>) -> Result<Contai
     // the (potentially slow) TPM open. Same pattern as the FIDO2
     // helper above.
     let header_src = header_path.unwrap_or(path);
-    let mut f = luksbox_core::file_util::open_existing_read_no_follow_policy(header_src)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes)?;
-    drop(f);
+    let header_bytes = crate::sync_cmd::read_header_src(header_src, path)?;
     let header = Header::from_bytes(&header_bytes)?;
     let has_pin_slot = header
         .keyslots
@@ -3837,7 +4439,7 @@ fn open_container_tpm2(path: &Path, header_path: Option<&Path>) -> Result<Contai
     let mut unseal_errs = luksbox_format::UnsealErrors::default();
     let mut unseal = |blob: &[u8]| unseal_errs.record(unseal_inner(blob));
 
-    Container::open(
+    crate::sync_cmd::open_with_material(
         path,
         header_path,
         UnlockMaterial::Tpm2 {
@@ -3871,10 +4473,7 @@ fn open_container_sep(path: &Path, header_path: Option<&Path>, fido2: bool) -> R
     // kinds route through `open_container_hybrid_pq_sep` via
     // `--pq-hybrid`.
     let header_src = header_path.unwrap_or(path);
-    let mut f = luksbox_core::file_util::open_existing_read_no_follow_policy(header_src)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes)?;
-    drop(f);
+    let header_bytes = crate::sync_cmd::read_header_src(header_src, path)?;
     let header = Header::from_bytes(&header_bytes)?;
     let has_plain_slot = header
         .keyslots
@@ -4040,7 +4639,7 @@ fn open_sep_common(
         let mut unseal_errs = luksbox_format::UnsealErrors::default();
         let mut unseal = |blob: &[u8]| unseal_errs.record(unseal_inner(blob));
 
-        match Container::open(
+        match crate::sync_cmd::open_with_material(
             path,
             header_path,
             UnlockMaterial::Sep {
@@ -4138,10 +4737,7 @@ fn open_container_hybrid_pq_sep(
     use luksbox_pq::seed_file;
 
     let header_src = header_path.unwrap_or(path);
-    let mut f = luksbox_core::file_util::open_existing_read_no_follow_policy(header_src)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes)?;
-    drop(f);
+    let header_bytes = crate::sync_cmd::read_header_src(header_src, path)?;
     let header = Header::from_bytes(&header_bytes)?;
 
     if !header
@@ -4161,7 +4757,7 @@ fn open_container_hybrid_pq_sep(
         .map_err(|e| format!("read kyber seed: {e}"))?;
     let sidecar_path = hybrid_sidecar::sidecar_path(path);
     // v3 vault-binding verification (see `read_for_vault` doc).
-    let entries = hybrid_sidecar::read_for_vault(&sidecar_path, path, header_path)
+    let entries = crate::sync_cmd::read_hybrid_for_vault(&sidecar_path, path, header_path)
         .map_err(|e| format!("read hybrid sidecar at {}: {e}", sidecar_path.display()))?;
 
     // Per-slot ML-KEM decapsulation: look up the slot's sidecar entry,
@@ -4200,10 +4796,7 @@ fn open_container_tpm2_fido2(path: &Path, header_path: Option<&Path>) -> Result<
     // Pre-scan header for any Tpm2Fido2 slot before doing TPM /
     // FIDO2 setup work.
     let header_src = header_path.unwrap_or(path);
-    let mut f = luksbox_core::file_util::open_existing_read_no_follow_policy(header_src)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes)?;
-    drop(f);
+    let header_bytes = crate::sync_cmd::read_header_src(header_src, path)?;
     let header = Header::from_bytes(&header_bytes)?;
     if !header
         .keyslots
@@ -4272,7 +4865,7 @@ fn open_container_tpm2_fido2(path: &Path, header_path: Option<&Path>) -> Result<
             // `Container::open` reports only UnlockFailed; keep the reason.
             let mut unseal_errs = luksbox_format::UnsealErrors::default();
             let mut unseal = |blob: &[u8]| unseal_errs.record(unseal_inner(blob));
-            Container::open(
+            crate::sync_cmd::open_with_material(
                 path,
                 header_path,
                 UnlockMaterial::Tpm2Fido2 {
@@ -4311,10 +4904,7 @@ fn open_container_hybrid_pq_tpm2(
     use luksbox_tpm::{SealedBlob, Tpm2Sealer};
 
     let header_src = header_path.unwrap_or(path);
-    let mut f = luksbox_core::file_util::open_existing_read_no_follow_policy(header_src)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes)?;
-    drop(f);
+    let header_bytes = crate::sync_cmd::read_header_src(header_src, path)?;
     let header = Header::from_bytes(&header_bytes)?;
 
     let seed_pw = read_hybrid_seed_passphrase()?;
@@ -4322,7 +4912,7 @@ fn open_container_hybrid_pq_tpm2(
         .map_err(|e| format!("read kyber seed: {e}"))?;
     let sidecar_path = hybrid_sidecar::sidecar_path(path);
     // v3 vault-binding verification (see `read_for_vault` doc).
-    let entries = hybrid_sidecar::read_for_vault(&sidecar_path, path, header_path)
+    let entries = crate::sync_cmd::read_hybrid_for_vault(&sidecar_path, path, header_path)
         .map_err(|e| format!("read hybrid sidecar at {}: {e}", sidecar_path.display()))?;
 
     let mut sealer = Tpm2Sealer::new().map_err(|e| format!("{e}"))?;
@@ -4367,7 +4957,7 @@ fn open_container_hybrid_pq_tpm2(
         // `Container::open` reports only UnlockFailed; keep the reason.
         let mut unseal_errs = luksbox_format::UnsealErrors::default();
         let mut unseal = |blob: &[u8]| unseal_errs.record(unseal_inner(blob));
-        match Container::open(
+        match crate::sync_cmd::open_with_material(
             path,
             header_path,
             UnlockMaterial::HybridPqTpm2 {
@@ -4406,10 +4996,7 @@ fn open_container_hybrid_pq_tpm2_fido2(
     use luksbox_tpm::{SealedBlob, Tpm2Sealer};
 
     let header_src = header_path.unwrap_or(path);
-    let mut f = luksbox_core::file_util::open_existing_read_no_follow_policy(header_src)?;
-    let mut header_bytes = [0u8; HEADER_SIZE];
-    f.read_exact(&mut header_bytes)?;
-    drop(f);
+    let header_bytes = crate::sync_cmd::read_header_src(header_src, path)?;
     let header = Header::from_bytes(&header_bytes)?;
 
     let pin = read_fido2_pin()?;
@@ -4418,7 +5005,7 @@ fn open_container_hybrid_pq_tpm2_fido2(
         .map_err(|e| format!("read kyber seed: {e}"))?;
     let sidecar_path = hybrid_sidecar::sidecar_path(path);
     // v3 vault-binding verification (see `read_for_vault` doc).
-    let entries = hybrid_sidecar::read_for_vault(&sidecar_path, path, header_path)
+    let entries = crate::sync_cmd::read_hybrid_for_vault(&sidecar_path, path, header_path)
         .map_err(|e| format!("read hybrid sidecar at {}: {e}", sidecar_path.display()))?;
 
     let mut sealer = Tpm2Sealer::new().map_err(|e| format!("{e}"))?;
@@ -4486,7 +5073,7 @@ fn open_container_hybrid_pq_tpm2_fido2(
             // `Container::open` reports only UnlockFailed; keep the reason.
             let mut unseal_errs = luksbox_format::UnsealErrors::default();
             let mut unseal = |blob: &[u8]| unseal_errs.record(unseal_inner(blob));
-            Container::open(
+            crate::sync_cmd::open_with_material(
                 path,
                 header_path,
                 UnlockMaterial::HybridPqTpm2Fido2 {
@@ -4574,6 +5161,9 @@ fn cmd_create(
     max_size: u64,
     format: VaultFormatArg,
     header_v3: bool,
+    // `Some(folder)`: `path` is in a staging folder and the vault becomes
+    // the sync bundle `folder` (`luksbox create <folder>.lbxs`).
+    bundle: Option<&Path>,
 ) -> Result<()> {
     let suite = parse_cipher(cipher)?;
     if path.exists() {
@@ -4777,13 +5367,21 @@ fn cmd_create(
         // to set it.
         let mut vfs = Vfs::open(cont)?;
         vfs.set_max_vault_size(max_size)?;
-        vfs.close()?;
+        cont = vfs.close()?;
         eprintln!(
             "  maximum size {}",
             luksbox_core::size::describe_size(max_size)
         );
     }
-    if let Some(hp) = header_path {
+    if let Some(dest) = bundle {
+        // Saved once (the first save writes the metadata format), then
+        // converted with the key already in hand: nothing is asked again.
+        let mut vfs = Vfs::open(cont)?;
+        let id = crate::sync_cmd::convert_open_vault(&mut vfs, dest)?;
+        vfs.close()?;
+        println!("created the sync bundle {} (id {id})", dest.display());
+        crate::sync_cmd::print_bundle_next_steps(dest);
+    } else if let Some(hp) = header_path {
         println!(
             "created {} + detached header at {}",
             path.display(),
@@ -4799,10 +5397,14 @@ fn cmd_create(
              Without it (or with a wrong passphrase against it) the vault is unrecoverable.",
             kp.display()
         );
-        eprintln!(
-            "  hybrid sidecar (public Kyber blobs) written next to the vault: {}",
-            luksbox_format::hybrid_sidecar::sidecar_path(path).display()
-        );
+        if bundle.is_some() {
+            eprintln!("  hybrid sidecar (public Kyber blobs) kept inside the bundle");
+        } else {
+            eprintln!(
+                "  hybrid sidecar (public Kyber blobs) written next to the vault: {}",
+                luksbox_format::hybrid_sidecar::sidecar_path(path).display()
+            );
+        }
     }
     // One-time tested-boundary advisory. v0.2.1 has been validated
     // end-to-end up to ~30 GiB of stored content with thousands of
@@ -4945,7 +5547,7 @@ fn create_hybrid_pq_fido2_with_params(
     );
     let pin = read_fido2_pin()?;
     eprintln!("Now choose a passphrase that encrypts the .kyber seed file at rest:");
-    let seed_pw = read_passphrase_confirmed("seed-file passphrase: ", NewSecretFor::FreshVault)?;
+    let seed_pw = read_new_seed_passphrase("seed-file passphrase: ", NewSecretFor::FreshVault)?;
 
     let mut auth = make_fido2_authenticator();
     let user_handle = random_user_handle()?;
@@ -5144,9 +5746,13 @@ fn cmd_info(path: &Path, header_path: Option<&Path>) -> Result<()> {
     let header_src = header_path.unwrap_or(path);
     // R15-H5: same strict-mode (`LUKSBOX_NO_FOLLOW_SYMLINKS`) handling
     // as every other header prescan.
-    let mut f = luksbox_core::file_util::open_existing_read_no_follow_policy(header_src)?;
-    let mut buf = [0u8; HEADER_SIZE];
-    f.read_exact(&mut buf)?;
+    let buf = crate::sync_cmd::read_header_src(header_src, path)?;
+    if header_path.is_none() && crate::sync_cmd::is_bundle(path) {
+        println!(
+            "sync bundle: {} (newest keyslot table shown)",
+            path.display()
+        );
+    }
     let h = Header::from_bytes(&buf).map_err(|e| {
         if header_path.is_none() {
             cli_err!(
@@ -5816,7 +6422,10 @@ fn cmd_enroll_tpm2_pin(path: &Path, unlock: &UnlockArgs) -> Result<()> {
         "TPM PIN: any string up to 64 bytes. Wrong PINs count toward the chip's \
          dictionary-attack lockout, so even short PINs (4-6 digits) are secure."
     );
-    let pin = read_passphrase_confirmed("TPM PIN: ", NewSecretFor::ExistingVault)?;
+    // A PIN, not a passphrase: `LUKSBOX_TPM_PIN` or the terminal, asked
+    // twice; no passphrase strength gate (the TPM's lockout protects a
+    // short PIN) and no `LUKSBOX_NEW_PASSPHRASE` (that is a passphrase).
+    let pin = read_new_tpm_pin()?;
     if pin.is_empty() {
         return Err("PIN cannot be empty (use --kind tpm2 for the no-PIN variant)".into());
     }
@@ -5885,7 +6494,7 @@ fn cmd_enroll_hybrid_pq_tpm2(path: &Path, unlock: &UnlockArgs, kem_size: u16) ->
 
     let mut sealer = Tpm2Sealer::new().map_err(|e| format!("{e}"))?;
     let seed_pw =
-        read_passphrase_confirmed(".kyber seed-file passphrase: ", NewSecretFor::ExistingVault)?;
+        read_new_seed_passphrase(".kyber seed-file passphrase: ", NewSecretFor::ExistingVault)?;
 
     // TPM half: random KEK + seal.
     let mut tpm_kek = Zeroizing::new([0u8; 32]);
@@ -6028,7 +6637,7 @@ fn cmd_enroll_hybrid_pq_sep(path: &Path, unlock: &UnlockArgs, kem_size: u16) -> 
 
     let mut sealer = SepSealer::new().map_err(|e| format!("{e}"))?;
     let seed_pw =
-        read_passphrase_confirmed(".kyber seed-file passphrase: ", NewSecretFor::ExistingVault)?;
+        read_new_seed_passphrase(".kyber seed-file passphrase: ", NewSecretFor::ExistingVault)?;
 
     // SEP half: the enclave derives the shared secret + opaque blob.
     eprintln!("sealing SEP half under the local Secure Enclave...");
@@ -6232,7 +6841,7 @@ fn cmd_enroll_sep_fused(
     // Collect the passphrase / seed-file passphrase before the SEP /
     // FIDO2 hardware steps so the user isn't left mid-touch.
     let seed_pw = if params.is_some() {
-        Some(read_passphrase_confirmed(
+        Some(read_new_seed_passphrase(
             ".kyber seed-file passphrase: ",
             NewSecretFor::ExistingVault,
         )?)
@@ -6478,7 +7087,7 @@ fn cmd_enroll_hybrid_pq_tpm2_fido2(path: &Path, unlock: &UnlockArgs, kem_size: u
     let mut sealer = Tpm2Sealer::new().map_err(|e| format!("{e}"))?;
     let pin = read_fido2_pin()?;
     let seed_pw =
-        read_passphrase_confirmed(".kyber seed-file passphrase: ", NewSecretFor::ExistingVault)?;
+        read_new_seed_passphrase(".kyber seed-file passphrase: ", NewSecretFor::ExistingVault)?;
     let mut auth = make_fido2_authenticator();
     let user_handle = random_user_handle()?;
 
@@ -6601,6 +7210,20 @@ fn cmd_revoke(path: &Path, unlock: &UnlockArgs, slot: usize) -> Result<()> {
     c.revoke_slot(slot)?;
     c.persist_header()?;
     println!("revoked slot {slot}");
+    // R16-17: on a bundle the master key stays the same, the provider
+    // keeps the old keyslot table in its version history (and in the
+    // folder until `sync gc`), and `rotate-mvk` is not available: the
+    // revoked credential still derives the master key with its own
+    // tools. Say so every time.
+    if sync_cmd::is_bundle(path) {
+        eprintln!(
+            "warning: on a sync bundle, revoking a keyslot does not change the master key, \
+             and the sync service keeps the old keyslot table in its history. Whoever held \
+             that credential can still read this vault with it. For a real revocation: \
+             `luksbox sync export`, `luksbox rotate-mvk` on the exported file, then \
+             `luksbox sync convert` it into a new bundle and delete this one."
+        );
+    }
     Ok(())
 }
 
@@ -6790,7 +7413,7 @@ fn update_fido2_at(_c: &mut Container, _slot: usize) -> Result<()> {
 /// authored by a former MVK holder). Replace C0/C1 control characters
 /// (newline, carriage return, ESC, ...) before they reach the terminal
 /// so a name cannot rewrite or hide lines of a listing.
-fn sanitize_for_terminal(name: &str) -> String {
+pub(crate) fn sanitize_for_terminal(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
         .collect()
@@ -6826,9 +7449,15 @@ fn cmd_mkdir(path: &Path, unlock: &UnlockArgs, inner: &str) -> Result<()> {
 }
 
 fn cmd_put(path: &Path, unlock: &UnlockArgs, local: &Path, inner: &str) -> Result<()> {
+    if std::fs::symlink_metadata(local).is_ok_and(|m| m.is_dir()) {
+        return cmd_put_tree(path, unlock, local, inner);
+    }
     let mut src = File::open(local)?;
     let mut vfs = open_vfs(path, unlock)?;
-    let (parent, name) = split_parent_name(&vfs, inner)?;
+    if is_open_vault_file(&vfs, local) {
+        return Err(format!("{} is this vault's own file", local.display()).into());
+    }
+    let (parent, name, inner) = put_target(&vfs, inner, local)?;
     if vfs.lookup(parent, &name).is_ok() {
         return Err(format!("{inner} already exists").into());
     }
@@ -6839,10 +7468,54 @@ fn cmd_put(path: &Path, unlock: &UnlockArgs, local: &Path, inner: &str) -> Resul
     Ok(())
 }
 
+/// Where `put` writes `local`: a destination of `/` or ending with `/`
+/// is a vault folder that receives it under its own name (`put v.lbx
+/// photo.jpg /` used to fail with "empty inner path"). An existing
+/// folder named without the trailing `/` is still refused, as any
+/// existing name is, with a hint: running the same folder `put` twice
+/// must not nest a second copy inside the first. Returns the parent
+/// folder, the new entry's name and its full path for messages.
+fn put_target(vfs: &Vfs, inner: &str, local: &Path) -> Result<(FileId, String, String)> {
+    let into_folder = inner.trim_start_matches('/').is_empty() || inner.ends_with('/');
+    if !into_folder
+        && vfs
+            .lookup_path(inner)
+            .and_then(|id| vfs.inode_kind(id))
+            .is_ok_and(|kind| kind == InodeKind::Directory)
+    {
+        return Err(format!(
+            "{inner} already exists (a folder): to put {} inside it, write {inner}/",
+            local.display()
+        )
+        .into());
+    }
+    if !into_folder {
+        let (parent, name) = split_parent_name(vfs, inner)?;
+        return Ok((parent, name, inner.to_string()));
+    }
+    let name = local
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            format!(
+                "cannot tell the name to give {} in the vault: give the full destination \
+                 path (for example /folder/name)",
+                local.display()
+            )
+        })?
+        .to_string();
+    let parent = vfs.lookup_path(inner.trim_end_matches('/'))?;
+    let full = format!("{}/{name}", inner.trim_end_matches('/'));
+    Ok((parent, name, full))
+}
+
 fn cmd_get(path: &Path, unlock: &UnlockArgs, inner: &str, local: &Path) -> Result<()> {
     let mut vfs = open_vfs(path, unlock)?;
     let id = vfs.lookup_path(inner)?;
     let st = vfs.stat(id)?;
+    if st.kind == InodeKind::Directory {
+        return get_tree(&mut vfs, id, inner, local);
+    }
     if st.kind != InodeKind::File {
         return Err(format!("{inner} is not a file").into());
     }
@@ -6853,6 +7526,229 @@ fn cmd_get(path: &Path, unlock: &UnlockArgs, inner: &str, local: &Path) -> Resul
     let mut dst = luksbox_core::file_util::secure_create_or_truncate(local)?;
     let n = copy_out(&mut vfs, id, &mut dst)?;
     println!("wrote {n} bytes to {}", local.display());
+    Ok(())
+}
+
+/// Whether `local` is the open vault's own file (copying it into the
+/// vault would read a file that grows with every write, without end).
+fn is_open_vault_file(vfs: &Vfs, local: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(own) = vfs.container().data_file_identity()
+            && let Ok(m) = std::fs::metadata(local)
+        {
+            return (m.dev(), m.ino()) == own;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vfs, local);
+        false
+    }
+}
+
+/// `put` of a folder: everything in it, one unlock and one save. A file
+/// that fails is removed again and the import stops; what was copied
+/// before it is saved and counted, so the command can be repeated into
+/// a fresh destination.
+fn cmd_put_tree(path: &Path, unlock: &UnlockArgs, local: &Path, inner: &str) -> Result<()> {
+    let mut vfs = open_vfs(path, unlock)?;
+    let (parent, name, inner) = put_target(&vfs, inner, local)?;
+    let inner = inner.as_str();
+    if vfs.lookup(parent, &name).is_ok() {
+        return Err(format!("{inner} already exists").into());
+    }
+    let mut stats = TreeStats::default();
+    let r = (|| -> Result<()> {
+        let dir = vfs.mkdir(parent, &name)?;
+        stats.dirs += 1;
+        put_tree_into(&mut vfs, dir, local, &mut stats)
+    })();
+    vfs.flush()?;
+    let summary = format!(
+        "{} file(s), {} folder(s), {} bytes into {inner}",
+        stats.files, stats.dirs, stats.bytes
+    );
+    if !stats.skipped.is_empty() {
+        eprintln!(
+            "note: skipped {} symbolic link(s) or special file(s) (not followed), e.g. {}",
+            stats.skipped.len(),
+            stats.skipped[0].display()
+        );
+    }
+    match r {
+        Ok(()) => {
+            println!("wrote {summary}");
+            Ok(())
+        }
+        Err(e) => Err(format!("stopped after {summary}: {e}").into()),
+    }
+}
+
+#[derive(Default)]
+struct TreeStats {
+    files: u64,
+    dirs: u64,
+    bytes: u64,
+    skipped: Vec<PathBuf>,
+    /// `get`: vault entries this system cannot name (Windows), left out.
+    unnamed: Vec<(String, &'static str)>,
+}
+
+/// Why this system cannot create a file called `name`, if it cannot.
+/// Only Windows restricts names beyond the vault's own rules; a vault
+/// made on Linux may hold `12:30.log`, which an export skips there.
+fn host_cannot_name(name: &str) -> Option<&'static str> {
+    if cfg!(windows) {
+        luksbox_core::file_util::windows_name_problem(name)
+    } else {
+        None
+    }
+}
+
+fn put_tree_into(vfs: &mut Vfs, dir: FileId, local: &Path, stats: &mut TreeStats) -> Result<()> {
+    let mut children: Vec<PathBuf> = std::fs::read_dir(local)
+        .and_then(|rd| rd.map(|e| e.map(|e| e.path())).collect())
+        .map_err(|e| format!("{}: {e}", local.display()))?;
+    children.sort();
+    for child in children {
+        let name = child
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("{}: the name is not valid UTF-8", child.display()))?
+            .to_string();
+        let ft = std::fs::symlink_metadata(&child)
+            .map_err(|e| format!("{}: {e}", child.display()))?
+            .file_type();
+        if ft.is_dir() {
+            let sub = vfs.mkdir(dir, &name)?;
+            stats.dirs += 1;
+            put_tree_into(vfs, sub, &child, stats)?;
+        } else if ft.is_file() && !is_open_vault_file(vfs, &child) {
+            let mut src = File::open(&child).map_err(|e| format!("{}: {e}", child.display()))?;
+            let f = vfs.create(dir, &name)?;
+            match copy_into(vfs, f, &mut src) {
+                Ok(n) => {
+                    stats.bytes += n;
+                    stats.files += 1;
+                }
+                Err(e) => {
+                    let _ = vfs.unlink(dir, &name);
+                    return Err(format!("{}: {e}", child.display()).into());
+                }
+            }
+        } else {
+            stats.skipped.push(child);
+        }
+    }
+    Ok(())
+}
+
+/// `get` of a folder: a new local folder with everything in it. Names
+/// come from the vault, which a former key holder may have written: one
+/// that could leave the destination (a separator, `..`) is refused.
+fn get_tree(vfs: &mut Vfs, id: FileId, inner: &str, local: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(local).is_ok() {
+        return Err(format!("{} already exists", local.display()).into());
+    }
+    let mut stats = TreeStats::default();
+    let r = get_tree_into(vfs, id, local, &mut stats);
+    if !stats.skipped.is_empty() {
+        // The path ends in a vault entry name (F6).
+        eprintln!(
+            "note: skipped {} symbolic link(s) in the vault (not recreated), e.g. {}",
+            stats.skipped.len(),
+            sanitize_for_terminal(&stats.skipped[0].display().to_string())
+        );
+    }
+    if let Some((p, why)) = stats.unnamed.first() {
+        eprintln!(
+            "note: {} entr(ies) not extracted because this system cannot name them, e.g. {p} \
+             ({why}); rename them in the vault to extract them",
+            stats.unnamed.len()
+        );
+    }
+    let summary = format!(
+        "{} file(s), {} folder(s), {} bytes from {inner} to {}",
+        stats.files,
+        stats.dirs,
+        stats.bytes,
+        local.display()
+    );
+    match r {
+        Ok(()) => {
+            println!("wrote {summary}");
+            Ok(())
+        }
+        Err(e) => Err(format!("stopped after {summary}: {e}").into()),
+    }
+}
+
+fn get_tree_into(vfs: &mut Vfs, id: FileId, local: &Path, stats: &mut TreeStats) -> Result<()> {
+    {
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            b.mode(0o700);
+        }
+        b.create(local).map_err(|e| {
+            format!(
+                "{}: {e}",
+                sanitize_for_terminal(&local.display().to_string())
+            )
+        })?;
+    }
+    stats.dirs += 1;
+    let mut entries = vfs.readdir(id)?;
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    for e in entries {
+        let n = e.name.as_str();
+        if n.is_empty()
+            || n == "."
+            || n == ".."
+            || n.contains('/')
+            || n.contains('\\')
+            || n.contains('\0')
+        {
+            return Err(format!(
+                "refusing vault entry name {:?}: it could leave the destination folder",
+                sanitize_for_terminal(n)
+            )
+            .into());
+        }
+        // Also covers `:` on Windows (drive prefix, alternate data
+        // stream): never joined, only reported.
+        if let Some(why) = host_cannot_name(n) {
+            stats.unnamed.push((
+                format!(
+                    "{}{}{}",
+                    local.display(),
+                    std::path::MAIN_SEPARATOR,
+                    sanitize_for_terminal(n)
+                ),
+                why,
+            ));
+            continue;
+        }
+        let dst = local.join(n);
+        match e.kind {
+            InodeKind::Directory => get_tree_into(vfs, e.id, &dst, stats)?,
+            InodeKind::File => {
+                let mut f = luksbox_core::file_util::secure_create_new(&dst).map_err(|err| {
+                    format!(
+                        "{}: {err}",
+                        sanitize_for_terminal(&dst.display().to_string())
+                    )
+                })?;
+                stats.bytes += copy_out(vfs, e.id, &mut f)?;
+                stats.files += 1;
+            }
+            InodeKind::Symlink => stats.skipped.push(dst),
+        }
+    }
     Ok(())
 }
 
@@ -6971,6 +7867,14 @@ fn validate_mountpoint_safety(user_supplied: &Path, canonical: &Path) -> Result<
         }
     }
     Ok(())
+}
+
+/// `--no-apple-double`, for the mount this process is about to make.
+fn apply_no_apple_double(on: bool) {
+    if on && luksbox_mount::FUSE_BACKEND != "fuse-t" {
+        eprintln!("warning: --no-apple-double only applies to FUSE-T mounts on macOS; ignored");
+    }
+    luksbox_mount::set_no_apple_double(on);
 }
 
 fn cmd_mount(
@@ -7168,10 +8072,17 @@ fn cmd_mount(
     // vault to.
     #[cfg(target_os = "windows")]
     if !foreground {
+        // `--anchor`, or the automatic one of a vault in a cloud folder:
+        // the helper process verifies and keeps it current.
+        let anchor = vfs.container().anchor_path().map(Path::to_path_buf);
+        // A sync bundle is handed over as a bundle (protocol v3): the
+        // helper opens its own sync session with the key.
+        let bundle = sync_cmd::is_bundle(&path_abs).then(|| path_abs.clone());
         return mount_in_background(
             vfs,
             unlock.header.as_deref(),
-            unlock.anchor.as_deref(),
+            anchor.as_deref(),
+            bundle.as_deref(),
             &mp_abs,
             sync_mode,
             shrink_on_close,
@@ -7186,7 +8097,16 @@ fn cmd_mount(
             mp_abs.display(),
         );
     }
+    // A sync bundle publishes while mounted and at unmount (from inside
+    // the mount, which a background mount runs in its own process).
+    sync_cmd::install_mount_hook();
     luksbox_mount::mount(vfs, &mp_abs, !foreground, sync_mode)?;
+    // R16-13: a background mount that returns here (FUSE-T) left the
+    // vault and the bundle session to its child process; this process
+    // must not publish or close the lease on its way out.
+    if !foreground {
+        sync_cmd::forget_active_session();
+    }
     Ok(())
 }
 
@@ -7363,6 +8283,7 @@ fn cmd_mount_fuse_t_helper(
     //   byte 0:        protocol version
     //                    0x01 = standard format, MVK-only payload
     //                    0x02 = deniable format, MVK + state payload
+    //                    0x03 = sync bundle, MVK-only payload
     //   bytes 1..33:   MVK (32 bytes)
     //
     //   v2 deniable additionally appends:
@@ -7395,6 +8316,28 @@ fn cmd_mount_fuse_t_helper(
         "luksbox-mount-helper: MVK received (protocol v{}), opening container",
         version_byte[0]
     );
+    // A bundle folder only through v3, which opens its sync session; the
+    // other hand-offs open a vault file. Checked once the key is read: an
+    // exit before that would show the parent a failed write instead of
+    // this message.
+    if sync_cmd::is_bundle(&vault_abs) != (version_byte[0] == 0x03) {
+        return Err(format!(
+            "{} {} a sync bundle, but the hand-off (protocol v{}) is for {}",
+            vault_abs.display(),
+            if sync_cmd::is_bundle(&vault_abs) {
+                "is"
+            } else {
+                "is not"
+            },
+            version_byte[0],
+            if version_byte[0] == 0x03 {
+                "a sync bundle"
+            } else {
+                "a vault file"
+            },
+        )
+        .into());
+    }
 
     let mut container = match version_byte[0] {
         0x01 => {
@@ -7433,13 +8376,27 @@ fn cmd_mount_fuse_t_helper(
             )
             .map_err(|e| format!("open deniable container ({}): {e}", vault_abs.display()))?
         }
+        // v3: a sync bundle (the Windows background mount, the macOS
+        // GUI's FUSE-T mount). The bundle is opened with the key: every
+        // header is checked against it, and this process takes its own
+        // sync session (the parent ended its own first), which publishes
+        // while mounted and at unmount (`install_mount_hook` below).
+        0x03 => {
+            if header_abs.is_some() || anchor_abs.is_some() {
+                return Err("a sync bundle takes no --header or --anchor".into());
+            }
+            sync_cmd::open_bundle_with_key(&vault_abs, &mvk)
+                .map_err(|e| format!("open sync bundle ({}): {e}", vault_abs.display()))?
+        }
         other => {
             return Err(format!(
-                "unknown helper protocol version 0x{other:02x} from parent (expected 0x01 or 0x02)"
+                "unknown helper protocol version 0x{other:02x} from parent (expected 0x01, 0x02 \
+                 or 0x03)"
             )
             .into());
         }
     };
+    let is_bundle_handoff = version_byte[0] == 0x03;
     // The parent verified the anchor before the hand-off, but this
     // process opens the vault file again: verify it again here, so a
     // vault swapped for an older copy in between is still refused, and
@@ -7451,8 +8408,12 @@ fn cmd_mount_fuse_t_helper(
         None => None,
     };
     let mut vfs = Vfs::open(container).map_err(|e| format!("open Vfs: {e}"))?;
-    check_anchor_generation(trusted_anchor_gen, &vfs)?;
+    check_vault_anchor(trusted_anchor_gen, &mut vfs)?;
     vfs.set_shrink_on_close(shrink_on_close);
+    if is_bundle_handoff {
+        // Publish now and then while mounted, and everything at unmount.
+        sync_cmd::install_mount_hook();
+    }
     eprintln!("luksbox-mount-helper: Vfs ready, calling mount");
 
     // Run the mount in foreground (no daemonize). The parent process
@@ -7532,7 +8493,11 @@ fn report_ready_and_release_stderr() {
 /// readable there for as long as the vault is mounted. An allowlist, so
 /// forgetting to update it can only lose a setting, never leak a secret.
 #[cfg(target_os = "windows")]
-const BACKGROUND_MOUNT_ENV_ALLOWLIST: [&str; 8] = [
+const BACKGROUND_MOUNT_ENV_ALLOWLIST: [&str; 10] = [
+    // Sync bundles: which device state and identity the helper's session
+    // uses; it must be the same as the `luksbox mount` that started it.
+    "LUKSBOX_SYNC_STATE_DIR",
+    "LUKSBOX_DEVICE_LABEL",
     "LUKSBOX_NO_FOLLOW_SYMLINKS",
     "LUKSBOX_NO_LOCK",
     "LUKSBOX_FORMAT_V2",
@@ -7577,6 +8542,7 @@ fn mount_in_background(
     vfs: Vfs,
     header: Option<&Path>,
     anchor: Option<&Path>,
+    bundle: Option<&Path>,
     mountpoint: &Path,
     sync_mode: bool,
     shrink_on_close: bool,
@@ -7604,7 +8570,10 @@ fn mount_in_background(
         p.canonicalize()
             .map_err(|e| cli_err!("cannot resolve {what} {}: {e}", p.display()))
     };
-    let vault = resolve(vfs.container().vault_path(), "vault")?;
+    let vault = match bundle {
+        Some(b) => resolve(b, "sync bundle")?,
+        None => resolve(vfs.container().vault_path(), "vault")?,
+    };
     let header = header.map(|p| resolve(p, "--header")).transpose()?;
     let anchor = anchor.map(|p| resolve(p, "--anchor")).transpose()?;
 
@@ -7620,6 +8589,12 @@ fn mount_in_background(
     {
         let mvk = vfs.container().mvk_clone();
         match vfs.container().deniable_handoff_state() {
+            // v3: a sync bundle, MVK only; the helper opens the bundle
+            // with it (each header is checked against the key).
+            None if bundle.is_some() => {
+                handoff.push(0x03);
+                handoff.extend_from_slice(mvk.as_bytes());
+            }
             None => {
                 handoff.push(0x01);
                 handoff.extend_from_slice(mvk.as_bytes());
@@ -7637,8 +8612,14 @@ fn mount_in_background(
             }
         }
     }
-    // Flush and close: the helper takes the vault's lock next.
+    // Flush and close: the helper takes the vault's lock next. For a sync
+    // bundle, also end this process's session the way every command does
+    // (publish what the open merged or replayed, remove its lease), which
+    // releases the per-device state lock the helper's session takes next.
     drop(vfs.close()?);
+    if bundle.is_some() {
+        sync_cmd::finish_active_session()?;
+    }
 
     // 2. Start the helper.
     let mut cmd = Command::new(&exe);
@@ -8227,7 +9208,7 @@ fn cmd_deniable_mount(
     #[cfg(target_os = "windows")]
     if !foreground {
         // Deniable vaults never shrink (a shrinking file would reveal deletions).
-        return mount_in_background(vfs, None, anchor, &mp_abs, sync_mode, false);
+        return mount_in_background(vfs, None, anchor, None, &mp_abs, sync_mode, false);
     }
 
     luksbox_mount::mount(vfs, &mp_abs, !foreground, sync_mode)?;
@@ -8242,6 +9223,32 @@ fn cmd_deniable_mount(
 // secrets don't end up in shell history / ps argv. File paths
 // (.kyber / .tpm-blob) come via --flag.
 
+/// `rpassword::prompt_password`, with a clear error when there is no
+/// terminal to ask on. rpassword opens `/dev/tty`; without one (a script,
+/// cron, `ssh host cmd`, a service) the error was a bare "No such device
+/// or address (os error 6)". Prompts that also accept a pipe or an
+/// environment variable try those first; this is the last resort, and
+/// the only source for the deniable commands, which never read a secret
+/// from the environment.
+fn prompt_password_tty(prompt: impl ToString) -> io::Result<String> {
+    rpassword::prompt_password(prompt).map_err(|e| {
+        #[cfg(unix)]
+        let no_tty = matches!(e.raw_os_error(), Some(libc::ENXIO) | Some(libc::ENOTTY));
+        #[cfg(not(unix))]
+        let no_tty = false;
+        if no_tty || e.kind() == io::ErrorKind::NotFound {
+            io::Error::new(
+                e.kind(),
+                "a passphrase or PIN is needed and there is no terminal to ask on; run the \
+                 command in a terminal (deniable commands always ask there), or give it \
+                 through LUKSBOX_PASSPHRASE / a pipe where the command supports that",
+            )
+        } else {
+            e
+        }
+    })
+}
+
 fn prompt_pass_twice(p1: &str, p2: &str) -> Result<zeroize::Zeroizing<String>> {
     // Wrap both reads in `Zeroizing` immediately so the heap allocation
     // returned by `rpassword` is scrubbed on every drop path -- panic,
@@ -8249,8 +9256,8 @@ fn prompt_pass_twice(p1: &str, p2: &str) -> Result<zeroize::Zeroizing<String>> {
     // form left the confirmation `b` as a plain `String` from prompt to
     // end-of-scope, so a panic between the two prompts would have leaked
     // the confirmation copy to ordinary heap memory.
-    let a = zeroize::Zeroizing::new(rpassword::prompt_password(p1)?);
-    let b = zeroize::Zeroizing::new(rpassword::prompt_password(p2)?);
+    let a = zeroize::Zeroizing::new(prompt_password_tty(p1)?);
+    let b = zeroize::Zeroizing::new(prompt_password_tty(p2)?);
     if *a != *b {
         return Err(cli_err!("passphrases do not match"));
     }
@@ -8280,15 +9287,13 @@ fn prompt_pass_twice(p1: &str, p2: &str) -> Result<zeroize::Zeroizing<String>> {
 /// a typo here locks the vault for good.
 #[cfg(all(feature = "hardware", target_os = "macos"))]
 fn prompt_deniable_seed_pw(envelope: &str) -> Result<zeroize::Zeroizing<String>> {
-    let a = zeroize::Zeroizing::new(rpassword::prompt_password(
+    let a = zeroize::Zeroizing::new(prompt_password_tty(
         "Seed-file passphrase (leave blank to reuse the envelope passphrase): ",
     )?);
     if a.is_empty() {
         return Ok(zeroize::Zeroizing::new(envelope.to_owned()));
     }
-    let b = zeroize::Zeroizing::new(rpassword::prompt_password(
-        "Confirm seed-file passphrase: ",
-    )?);
+    let b = zeroize::Zeroizing::new(prompt_password_tty("Confirm seed-file passphrase: ")?);
     if *a != *b {
         return Err(cli_err!("seed-file passphrases do not match"));
     }
@@ -8547,7 +9552,7 @@ fn cli_open_deniable_v2(
     // hinted with the user's intended slot kind. Wrap immediately so
     // the `rpassword`-returned `String` heap allocation is scrubbed
     // even if the envelope-open step below panics.
-    let pass_zeroizing = zeroize::Zeroizing::new(rpassword::prompt_password("Passphrase: ")?);
+    let pass_zeroizing = zeroize::Zeroizing::new(prompt_password_tty("Passphrase: ")?);
     let env_cred = DeniableCredential::Passphrase {
         passphrase: pass_zeroizing.as_bytes(),
         argon2,
@@ -9007,7 +10012,7 @@ fn cli_pq_decap_with_fallback(
     } else {
         "Seed-file passphrase: "
     };
-    let typed_seed_pw = zeroize::Zeroizing::new(rpassword::prompt_password(prompt_text)?);
+    let typed_seed_pw = zeroize::Zeroizing::new(prompt_password_tty(prompt_text)?);
     let seed_pw_bytes: zeroize::Zeroizing<Vec<u8>> = if typed_seed_pw.is_empty() {
         match envelope_pw {
             Some(env) => zeroize::Zeroizing::new(env.to_vec()),
@@ -9187,7 +10192,7 @@ fn cli_create_pq_fido2_deniable_v2(
     let pass = prompt_pass_twice("Passphrase: ", "Confirm:    ")?;
     let pin = read_fido2_pin()?;
     // Blank = reuse envelope passphrase (aligns with GUI/wizard).
-    let typed_seed_pw = zeroize::Zeroizing::new(rpassword::prompt_password(
+    let typed_seed_pw = zeroize::Zeroizing::new(prompt_password_tty(
         "Seed-file passphrase (leave blank to reuse the envelope passphrase): ",
     )?);
     let seed_pw: zeroize::Zeroizing<Vec<u8>> = if typed_seed_pw.is_empty() {
@@ -9270,7 +10275,7 @@ fn cli_create_tpm_deniable_v2(
     // Optional TPM userAuth. Empty input means "no PIN" -- the
     // unlock side must then use `unseal` (no PIN) or the TPM
     // rejects with TPM_RC_AUTH_FAIL and bumps the DA counter.
-    let pin_in = zeroize::Zeroizing::new(rpassword::prompt_password("TPM PIN (empty for none): ")?);
+    let pin_in = zeroize::Zeroizing::new(prompt_password_tty("TPM PIN (empty for none): ")?);
     let pin_bytes: Option<&[u8]> = if pin_in.is_empty() {
         None
     } else {
@@ -9350,7 +10355,7 @@ fn cli_create_pq_tpm_deniable_v2(
     let pass = prompt_pass_twice("Passphrase: ", "Confirm:    ")?;
     let (secret, blob) = cli_tpm_seal_to_bytes(None)?;
     // Blank = reuse envelope passphrase (aligns with GUI/wizard).
-    let typed_seed_pw = zeroize::Zeroizing::new(rpassword::prompt_password(
+    let typed_seed_pw = zeroize::Zeroizing::new(prompt_password_tty(
         "Seed-file passphrase (leave blank to reuse the envelope passphrase): ",
     )?);
     let seed_pw: zeroize::Zeroizing<Vec<u8>> = if typed_seed_pw.is_empty() {
@@ -9418,7 +10423,7 @@ fn cli_create_pq_tpm_fido2_deniable_v2(
     let pass = prompt_pass_twice("Passphrase: ", "Confirm:    ")?;
     let pin = read_fido2_pin()?;
     // Blank = reuse envelope passphrase (aligns with GUI/wizard).
-    let typed_seed_pw = zeroize::Zeroizing::new(rpassword::prompt_password(
+    let typed_seed_pw = zeroize::Zeroizing::new(prompt_password_tty(
         "Seed-file passphrase (leave blank to reuse the envelope passphrase): ",
     )?);
     let seed_pw: zeroize::Zeroizing<Vec<u8>> = if typed_seed_pw.is_empty() {
@@ -9780,8 +10785,26 @@ fn check_new_vault_max_size(
 /// `luksbox size`: show where the vault file's size goes, and optionally
 /// set its maximum size (`--max`) or give back the free space at its end
 /// (`--shrink`).
-fn cmd_size(path: &Path, unlock: &UnlockArgs, max: Option<&str>, shrink: bool) -> Result<()> {
+fn cmd_size(
+    path: &Path,
+    unlock: &UnlockArgs,
+    max: Option<&str>,
+    shrink: bool,
+    metadata_size: Option<&str>,
+) -> Result<()> {
     let mut vfs = open_vfs(path, unlock)?;
+    if let Some(s) = metadata_size {
+        let bytes = parse_byte_size(s)?;
+        let old = vfs.container().header.metadata_size;
+        vfs.resize_metadata_region(bytes)?;
+        if bytes != old {
+            println!(
+                "Resized the file list region from {} to {}.",
+                luksbox_core::size::format_size(old),
+                luksbox_core::size::format_size(bytes)
+            );
+        }
+    }
     if let Some(s) = max {
         let bytes = parse_size_option("--max", s)?;
         if let Err(e) = vfs.set_max_vault_size(bytes) {
@@ -9795,6 +10818,8 @@ fn cmd_size(path: &Path, unlock: &UnlockArgs, max: Option<&str>, shrink: bool) -
     }
     let freed = if shrink { Some(vfs.shrink()?) } else { None };
     let report = vfs.space_report()?;
+    let file_list = vfs.metadata_budget_status();
+    let remedy = vfs.file_list_remedy();
     // Saves a changed maximum size.
     vfs.close()?;
 
@@ -9803,7 +10828,7 @@ fn cmd_size(path: &Path, unlock: &UnlockArgs, max: Option<&str>, shrink: bool) -
         Some(n) => println!("Gave back {}.", luksbox_core::size::format_size(n)),
         None => {}
     }
-    print_space_report(path, &report, true);
+    print_space_report(path, &report, Some((file_list, remedy)), true);
     Ok(())
 }
 
@@ -9817,7 +10842,12 @@ pub(crate) fn parent_dir(path: &Path) -> &Path {
 
 /// The `luksbox size` report, shared with the wizard. `cli` adds the
 /// command that gives back the free space at the end.
-pub(crate) fn print_space_report(path: &Path, report: &luksbox_vfs::SpaceReport, cli: bool) {
+pub(crate) fn print_space_report(
+    path: &Path,
+    report: &luksbox_vfs::SpaceReport,
+    file_list: Option<(luksbox_vfs::MetadataBudgetStatus, &str)>,
+    cli: bool,
+) {
     use luksbox_core::size::{describe_size, format_size};
     println!("{}", path.display());
     println!("  File size:      {}", format_size(report.file_size));
@@ -9825,6 +10855,30 @@ pub(crate) fn print_space_report(path: &Path, report: &luksbox_vfs::SpaceReport,
         "  Metadata:       {} (header and encrypted file tree, fixed)",
         format_size(report.fixed_size)
     );
+    // How full the file list is: the region holds the names, folders and
+    // (for files up to 1 MiB) the chunk lists, and cannot be enlarged.
+    if let Some((s, remedy)) = file_list {
+        // "Full" is what new entries are refused on; the room the list of
+        // free space may take is shown apart (a save shortens that list
+        // when it does not fit, so it never refuses anything, but a
+        // smaller region must leave room for it).
+        println!(
+            "  File list:      {}% full ({} of {})",
+            s.entries_used_pct(),
+            format_size(s.used_bytes.saturating_sub(s.free_list_bytes) as u64),
+            format_size(s.budget_bytes as u64),
+        );
+        if s.free_list_bytes > 0 {
+            println!(
+                "    plus up to {} for the list of free space (a smaller region must leave room \
+                 for it)",
+                format_size(s.free_list_bytes as u64)
+            );
+        }
+        if s.near_capacity() {
+            println!("    new files will soon be refused: {remedy}");
+        }
+    }
     println!("  Used by files:  {}", format_size(report.used));
     let tail = match (report.reclaimable, cli) {
         (0, _) => String::new(),

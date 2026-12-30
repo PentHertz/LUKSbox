@@ -14,6 +14,929 @@ canonical record.
 
 ---
 
+## [v0.7.1] - 2026-12-29
+
+First stable release of the v0.7 line. There is no stable v0.7.0: this
+release is `v0.7.0-rc.1` and `v0.7.1-rc.1` (their entries below) plus the
+changes listed here, made since the second release candidate. Sync
+bundles are still experimental: keep a `.lbx` copy of anything that
+matters (`luksbox sync export`).
+
+Upgrading from v0.6.x: existing vaults, headers, anchors and keyslots
+open unchanged and keep their format. A sync bundle needs v0.7.0-rc.1 or
+later to open. From a v0.7 release candidate: nothing to do.
+
+Highlights since v0.6.1, details here and in the release candidates'
+entries:
+
+- **Sync bundles (`.lbxs`), experimental.** A vault kept as a folder of
+  small encrypted objects in a cloud folder: only changed parts upload,
+  and several devices can use it, offline changes included. Created from
+  the GUI, the command line or the wizard; mounted on every platform.
+- **`luksbox merge`** joins two copies of a `.lbx`, and a `.lbx` in a
+  cloud folder now gets an automatic rollback anchor on each device.
+- **Resizable file list region** (`luksbox size --metadata-size`, the
+  wizard, the GUI), for faster saves on slow drives.
+- **macOS:** Chinese file names show in the GUI again (#42), and
+  `--no-apple-double` keeps `._*` files out of a mounted vault (#43).
+- **Security updates** of the bundled C libraries and of Rust
+  dependencies.
+
+### Added
+
+- **macOS: `--no-apple-double` keeps `._*` files out of a mounted vault**
+  (#43). On `luksbox mount` and `deniable-mount`, and a checkbox next to
+  Eager flush in the GUI; FUSE-T mounts then pass `noappledouble` and
+  `noapplexattr`. Needs FUSE-T 1.2.9 or later (`brew upgrade --cask
+  fuse-t`); older versions ignore the options. Files already in a vault
+  are not removed. Off by default: a mounted vault does not store
+  extended attributes, so with the option on, `cp` and `ditto` of a file
+  that has some (any download has `com.apple.quarantine`) fail, and `cp`
+  leaves an empty file. Clear them first (`xattr -c <file>`) or copy with
+  `rsync`.
+
+### Fixed
+
+- **GUI on macOS 15 and later: Chinese file names showed as boxes**
+  (#42). The fallback font was PingFang, which macOS no longer keeps in
+  `/System/Library/Fonts`; the GUI now also tries Hiragino Sans GB,
+  Heiti SC and Arial Unicode. Names stored in vaults were never
+  affected.
+- **Bundled C libraries with security fixes: tpm2-tss 4.2.3 and libcbor
+  0.15.2.** tpm2-tss 4.2.3 fixes GHSA-8fwv-r544-cjrh, in the FAPI layer.
+  The Windows builds had stayed on 4.2.1 and the CI and release caches
+  had kept their old names in `v0.7.1-rc.1`, whose entry says otherwise;
+  both are corrected. libcbor (static FIDO2 + TPM CLI) goes from 0.14.0
+  to 0.15.2: GHSA-frh9-3gqx-pqg2, GHSA-pj89-8hch-p7vp,
+  GHSA-395p-m7q2-jqh7 and GHSA-jjp4-73pq-ppx9. A rebuild also picks up Alpine's fixed OpenSSL,
+  zlib and musl packages.
+- **Rust dependencies with security advisories**: serde_json 1.0.157
+  (RUSTSEC-2026-0649, -0650, -0659), url 2.5.9 (RUSTSEC-2026-0592),
+  zbus 5.19.2 (RUSTSEC-2026-0724, -0740) and zvariant 5.15.2
+  (RUSTSEC-2026-0741). rustix 1.1.7 fixes an unsoundness
+  (RUSTSEC-2026-0486), and three yanked crates are replaced.
+- **CI and release: the Windows TPM build failed to link** (LNK1181,
+  `tss2-sys.lib`) when it restored a cache. The step that drops the
+  cached tpm2-tss build did not know the directory layout newer cargo
+  versions use.
+
+## [v0.7.1-rc.1] - 2026-11-12
+
+Second release candidate of the v0.7 line: `v0.7.0-rc.1` (its entry
+below) plus the changes listed here. Sync bundles are still
+experimental: keep a `.lbx` copy of anything that matters (`luksbox sync
+export`).
+
+Upgrading from v0.7.0-rc.1: nothing to do; vaults and sync bundles open
+unchanged and keep their format. From v0.6.x: see the `v0.7.0-rc.1`
+entry.
+
+### Added
+
+- **Mount a sync bundle from the GUI on macOS (FUSE-T).** It said
+  "Mounting a sync bundle is not available with FUSE-T yet". The GUI
+  now hands the bundle to its FUSE-T mount helper as the Windows
+  background mount does (hand-off protocol v3): the vault is saved and
+  the GUI's own sync session finished (what was saved is uploaded), then
+  the helper opens the bundle with the master key and holds the session,
+  uploading every two minutes while mounted and everything (with merges)
+  at unmount, shown as a toast ("Sync bundle: uploaded commit #N", or
+  the error; what did not go up stays staged on this device). The
+  optional sandbox (`LUKSBOX_SANDBOX_HELPER=1`) lets the helper write
+  this device's sync state folder too (`SYNC_DIR`). `luksbox mount`
+  prints `luksbox: unmounted, uploading the last changes` and what it
+  published when a bundle's mount ends. Test:
+  `helper_command_tests::a_sync_bundle_mounts_through_the_helper_and_publishes_at_unmount`
+  (real FUSE-T mount, unsandboxed and sandboxed; a second device reads
+  what was written through the mount).
+- **Create a sync bundle from the command line and the wizard.**
+  `luksbox create <folder>.lbxs` makes one in one step, with any create
+  option except those a bundle has no use for (`--header`, `--anchor`,
+  `--max-size`, the v2 formats, refused up front). In the wizard, Create
+  a new vault asks for the vault type first (file or sync bundle) and
+  offers to mount a new bundle at once, and an open vault has Make a sync
+  bundle from this vault. Like New vault > Sync bundle in the GUI, the
+  vault is built in a private staging folder on this computer (removed
+  afterwards) and converted, so nothing is asked twice, and a
+  post-quantum vault's public sidecar goes inside the bundle.
+  `docs/SYNC_BUNDLES.md` describes every way in.
+- **Tests: sync bundles for every keyslot kind, end to end.** The CLI and
+  TUI scenario scripts create and open bundles of every kind and on two
+  devices: FIDO2 with debug builds' software authenticator
+  (`LUKSBOX_TEST_FIDO2_MOCK=<seed>`, compiled out of release builds like
+  `LUKSBOX_TEST_FAST_KDF`), TPM 2.0 against swtpm (CI and a container
+  recipe in `TESTING.md`), the Secure Enclave on a Mac that has one
+  (Touch ID on request). `luksbox-sync` tests every hardware kind at the
+  bundle layer with mocks, and `luksbox mount` of a bundle is tested on
+  Linux and macOS too.
+
+### Fixed
+
+- **Sync bundle in a Google Drive for desktop folder: opens failed at
+  random and worked when retried**, with "rollback detected: this
+  device saw commit N ..., the bundle now shows M" or "metadata blob
+  deserialization failed". While Drive uploads a file it keeps a second
+  name for it (a hard link in `.tmp.driveupload` next to the bundle),
+  and the bundle store refused any object with more than one link, so
+  the commit or page being uploaded at that moment looked withheld or
+  damaged. The link count no longer decides anything (macOS, Linux and
+  Windows): an object is used when it authenticates, which binds it to
+  its name, and symbolic links, FIFOs, devices and wrong sizes are still
+  refused before a byte is read; nothing is ever written through an
+  existing name, and removing an object removes only the bundle's name
+  for it. A hard link planted to a file outside the bundle is read into
+  memory, fails authentication and counts as damaged, as any altered
+  object does. Test: `provider_tampering::
+  objects_a_sync_client_is_uploading_still_open` (every area linked as
+  Drive does, opened read-only and writable, published meanwhile).
+- **`LUKSBOX_SEED_PASSPHRASE` when a seed file is written**: creating or
+  enrolling a hybrid FIDO2 / TPM / Secure Enclave kind wrote the new
+  `.kyber` seed under `LUKSBOX_NEW_PASSPHRASE`, while unlocking those
+  kinds reads `LUKSBOX_SEED_PASSPHRASE` first: a script that set it could
+  not open what it had just made. A new seed now uses it too when set.
+- Opening a sync bundle in the wizard no longer asks whether it uses a
+  detached header (a bundle keeps its header in the folder), and `luksbox
+  sync convert` removes the bundle folder it made when it fails halfway
+  (a full disk), as the GUI does, so a retry does not find a half bundle.
+- **tpm2-tss 4.2.1 -> 4.2.2 in every build that bundles it** (the static
+  FIDO2 + TPM CLI, the Linux `bundled-tpm` lanes and Windows). 4.2.2,
+  released 2026-11-12, fixes GHSA-89w7-5q38-fgm3 (CVE pending) and
+  bounds and alignment bugs in the MU, ESYS, SAPI and FAPI layers and
+  the swtpm TCTI (undersized responses). The bundled-library gate
+  refused 4.2.1 once 4.2.2 was out. New SHA-256 pins for the three
+  archives (the release tarball's signature checks against the same
+  release key as 4.2.1); CI and release caches are renamed so no old
+  vendored build is reused.
+- **GUI build: 36 `float_literal_f32_fallback` warnings on newer Rust**
+  (a future-incompatibility lint, set to become an error). Every
+  `Stroke::new(1.0, ...)` now spells its width `1.0_f32`.
+
+## [v0.7.0-rc.1] - 2026-11-10
+
+First release candidate of the v0.7.0 line. The minor bump marks a new
+storage format, sync
+bundles (`.lbxs`): a vault kept as a folder of small encrypted objects
+in a cloud folder, usable from several devices. Bundles are
+experimental: keep a `.lbx` copy of anything that matters (`luksbox
+sync export`).
+
+Upgrading from v0.6.x: existing vaults, headers, anchors and keyslots
+open unchanged and keep their format. A sync bundle needs v0.7.0+ to
+open. Turning a vault into one (`luksbox sync convert`, or Make sync
+bundle... in the GUI) leaves the `.lbx` untouched, and `luksbox sync
+export` turns a bundle back into a `.lbx`.
+
+### Added
+
+- **GUI: the size of the file list region at create** (On-disk format,
+  advanced), as `luksbox create --metadata-size`. Every save rewrites
+  this region twice in full, so a smaller one (16, 4 or 1 MiB instead
+  of 64) makes saves faster on a USB stick or SD card, at the cost of
+  how many files the vault can hold (about 700 files of 1 MB per MiB,
+  far more large or tiny files; the region cannot grow later). The
+  default is unchanged.
+- **How full the file list is** ("File list: 42% full (27 MB of
+  64 MB)") in `luksbox size`, the wizard's Vault size and the GUI's
+  Vault size dialog. It was only reported at 75 % and 90 % during a
+  save.
+- **Resizing the file list (metadata) region of an existing vault**:
+  `luksbox size <vault> --metadata-size 32M` (64K to 64M, steps of
+  64K), the wizard's Vault size > "Change the file list region", the
+  GUI's Vault size > File list region > Resize, for every kind of
+  vault (protocols in `docs/VAULT_SIZE.md`). A vault file is rewritten
+  next to itself with the new layout (the encrypted chunks are copied
+  unchanged, only the file list is re-encrypted) and renamed over the
+  original, like the master key rotation: a crash before the rename
+  leaves it as it was. A detached header is installed after the rename
+  from a `<header>.resizing` intent that the next open finishes or
+  undoes after a crash. A sync bundle changes in place, saves pages and
+  header together, and publishes the result as a new commit that other
+  devices merge with their changes. Deniable vaults:
+  `luksbox deniable-resize --data-moves-visibly`, a wizard entry and
+  the GUI, each with an acknowledgment (the data moves visibly). A
+  smaller region is refused when the file list does not fit; an armed
+  anchor is moved on only after the commit. The 75 % / 90 % "file list"
+  warnings and the "metadata region is full" error now suggest
+  enlarging the region when the vault is under 64 MiB.
+- **Sync bundles, merges across a layout change**: every view of
+  another commit (merge sides, base, snapshots, changes saved on an
+  older commit) now opens under that commit's own header instead of the
+  session head's, and a header taken from the other side of a merge is
+  staged only over an image with its layout. When a fork's first head
+  carries an older header than this device saw (a keyslot change or a
+  resize published here while another device committed on the older
+  header), the open now uses the complete head with the newest header
+  instead of refusing the bundle as a rollback (a session's finish does
+  the same); the device never works on, or publishes over, an older
+  header than one it saw, and a header that is really gone is still a
+  rollback. A save whose record is written no longer fails on the
+  cleanup after it, and a merge base whose header object is gone merges
+  two-way instead of failing the open.
+- **Headless GUI scenarios** (`crates/luksbox-gui/src/app/gui_scenarios.rs`):
+  the real app driven through its widgets without a display
+  (egui_kittest, a test-only dependency): create a vault file, a sync
+  bundle and a detached-header + anchor + hidden-sizes vault from the
+  form, a deniable vault (master key rotation, a wrong passphrase
+  refused), every browser action, keyslots, lock and unlock, mount,
+  bundle conversion and versions, checking the vault and extracted
+  files.
+
+- **Sync bundles (`.lbxs`), experimental.** A vault kept as a folder in
+  Dropbox, Google Drive, OneDrive, iCloud Drive, Nextcloud or
+  Syncthing: only changed parts upload (a few MiB per small edit,
+  Google Drive included, instead of the whole vault or about 128 MiB),
+  several devices can use it (concurrent and offline changes are
+  merged, conflicting edits keep both versions), and a half-synced
+  folder never opens as a mixed state. Changes upload in the
+  background; the vault (open or mounted) stays usable while they
+  do. The provider sees no file names, sizes, count or structure.
+  Every object is sealed under its own key with a key commitment;
+  commits are hash-linked; each device detects rollback, withheld or
+  duplicated commits and revoked credentials. Keyslot changes made on
+  two devices at once are merged slot by slot (a removal always wins).
+  `luksbox sync convert | export | status | push | verify | snapshots
+  | gc | discard-local`; every other command, the wizard and the GUI
+  accept a bundle folder. The GUI creates one from New vault (Sync
+  bundle) or from an open vault (Make sync bundle...), browses its
+  earlier versions and copies files back from them (Versions), and
+  deletes one from the recent list. On Linux, bundle folders get a
+  LUKSbox folder icon in GIO-based file managers (GNOME Files and
+  others).
+  New crates `luksbox-sync` and `luksbox-merge`; format in
+  `docs/CRYPTO_SPEC.md` section 22, guide in `docs/SYNC_BUNDLES.md`,
+  design in `docs/CLOUD_SYNC_DESIGN.md` and
+  `docs/CLOUD_SYNC_IMPLEMENTATION.md`.
+- **`luksbox merge`**: merge two copies of a `.lbx` (for example a sync
+  service's "conflicted copy") into a new vault; files changed in both
+  are kept twice, nothing is dropped. The result counts as newer than
+  both copies, so it can be put in place of the vault.
+- **A single `.lbx` in a cloud folder is safer** (Dropbox, Google
+  Drive, OneDrive, iCloud Drive, Nextcloud, Syncthing, Box):
+  - each device keeps an automatic rollback anchor for it in its app
+    data (not for deniable vaults, not with `--anchor`). An older copy
+    than this device has seen (a restored version, or another device's
+    older copy kept after a sync conflict) is refused; a newer one from
+    another device is accepted. `LUKSBOX_NO_AUTO_ANCHOR=1` turns it off;
+  - copies the sync service made next to the vault ("conflicted copy",
+    `name (1).lbx`, `.sync-conflict-...`) are listed at every open,
+    with the `luksbox merge` command;
+  - if the sync service replaces the vault file while it is open, what
+    was saved after that goes to `name (unsaved changes <time>).lbx`
+    instead of being lost;
+  - the first open on each device says the folder is synced and points
+    at sync bundles.
+
+### Security
+
+- **Windows review of 2026-11-08 (sync bundle store).** First run of the
+  sync bundle code on Windows (Windows 11, NVMe, Defender on); the
+  entries below each have a regression test in
+  `crates/luksbox-sync/src/fs_store_win.rs`, and CI now runs
+  `luksbox-sync` and the CLI sync tests on its Windows runner.
+- **A locked object was taken for a damaged one (Windows).** Any error
+  opening an object, a sharing violation from a sync client or virus
+  scanner included, was reported as a refused object, which the bundle
+  counts as damage: a false rollback alarm, and an object refused on
+  this device only could leave another device's commit unreachable and
+  planned for garbage collection. Only the store's own checks (link,
+  junction, wrong kind) now refuse; OS errors are I/O errors, as on
+  Unix, and sharing violations are retried with backoff first.
+- **A folder could be swapped for a junction between its check and a
+  write or deletion (Windows).** The bundle, area and shard folders are
+  now pinned (held open without `FILE_SHARE_DELETE`) while the store
+  works in them, so they cannot be renamed, deleted or replaced; the
+  area folders `h`, `l`, `x` were not checked again at all after open.
+  A folder that differs from ours only in case (`AB` for `ab`) is no
+  longer taken for ours.
+- **OneDrive Files On-Demand folders were refused (Windows).** Cloud
+  placeholders are reparse points; when they show as such, the whole
+  bundle was refused as "a link". Cloud Files reparse tags are now
+  accepted (and the file re-opened normally so it can be downloaded,
+  required to be the same file); every other reparse point stays
+  refused. An online-only object whose provider is not running is an
+  I/O error, not a damaged object. Tested on real placeholders made
+  with the Cloud Files API under a local sync root.
+- **Temporary files of interrupted writes stayed forever (Windows).**
+  Objects are now written as `.tmp-<hex>` and installed with a
+  write-through, no-replace rename; `sweep_tmp` removes leftovers (and
+  the `<name>.tmp.<hex>` files of earlier builds).
+- **macOS review of 2026-11-08 (sync bundles, merge, vault I/O, mounts).**
+  The entries below up to the `cargo audit` one come from a security and
+  functional review of this branch on macOS 26 (Apple M5 Max, FUSE-T
+  1.2.9); each has a regression test unless said otherwise.
+- **`luksbox merge` could bring back a revoked keyslot or an old master
+  key.** The result is a copy of the second file (THEIRS) with the
+  first one's changes, header included, and the hint printed next to a
+  vault with conflict copies put the copy second. Following it after a
+  revoke (or a rotation) gave the result the copy's older keyslots: the
+  removed passphrase opened it. `merge` now refuses copies of different
+  vaults or under different master keys (constant-time compare), and
+  refuses when the second file has an older keyslot table (or, at the
+  same generation, keyslots the first lacks, unless
+  `--keep-theirs-keyslots`), printing the command the right way round.
+  The hint (CLI and GUI) gives the copy first, as documented, and the
+  rollback messages no longer suggest deleting the anchor after a
+  rotation. `--header` is refused (one detached header cannot belong to
+  every copy) and a failed merge removes its partial output.
+- **`luksbox merge` and `luksbox sync convert` skipped rollback
+  detection.** They now check this device's anchors (the automatic one
+  of a vault in a cloud folder, and `--anchor`) without writing them: a
+  merge whose two copies are both older than what this device saw, or
+  whose kept keyslot table is older, is refused, as is converting a
+  rolled-back vault, so a rollback can no longer be laundered through
+  `mv merged.lbx vault.lbx`.
+- **Sync bundles: a garbage-collected commit put back by the provider
+  was merged into the vault.** A manifest below its device's checkpoint
+  counted as a live head and was union-merged, bringing back files
+  deleted long ago, and with one page of the real head withheld it
+  opened as the writable head. Collected commits are never opened,
+  merged or offered as snapshots now (still-present ones only serve as
+  merge bases).
+- **Sync bundles: a merge without its common ancestor became a two-way
+  union.** With the base incomplete (a page or its header object
+  deleted by the provider) deleted files came back and the keyslot table
+  was chosen by generation, which could undo a revoke. Concurrent
+  versions are merged only over their complete common ancestor; until
+  it is in the bundle they stay separate with a warning ("N concurrent
+  version(s) were not merged"), and local changes wait read-only.
+  Garbage collection keeps the merge base of commits pinned by a lease.
+- **Sync bundles: a device could open a version older than the newest
+  it had seen.** The rollback check only tested that the commits it saw
+  were present: deleting a manifest mid-history, or withholding one
+  object of the head, opened an older state with notices that read as
+  sync lag. A seen commit that is present but not usable is a rollback
+  error; when nothing complete descends from what this device last
+  opened or published, a writable open refuses ("the newest version
+  this device has seen ... is not complete in the bundle"), and
+  read-only commands show the older version with a warning.
+- **GUI: revoking a keyslot of a sync bundle claimed the credential was
+  locked out.** The master key does not change and the provider keeps
+  the old keyslot table (R16-17): the GUI now says so, as the CLI does,
+  with the export, rotate-mvk, convert procedure.
+- **An interrupted detached-header resize was finished or undone before
+  the unlock**, trusting the `.resizing` intent file: on any open
+  attempt, even with a wrong passphrase, it could delete the header
+  mirrors and write the intent's header over the live one. It now runs
+  only after the vault is unlocked with a verified header (the intent's
+  own header when it is installed); the intent is read without
+  following links or blocking on a FIFO, bounded, and must match the
+  vault's header salt, layout and generation, or it is ignored with a
+  warning.
+- **A resize or MVK rotation could leave an old-layout `.header-bak`**
+  (crash after the rename, or a failed folder sync), which a later
+  header failure would have opened with the wrong data offset. The
+  mirrors are removed durably before the rename, and recovery refuses a
+  header mirror whose layout does not fit the vault file.
+- **Deniable vaults: a resize or MVK rotation wrote `<vault>.rotating`**,
+  a predictable LUKSbox-shaped name that stayed after a crash. The
+  temporary copy is now a hidden file named from the vault key, removed
+  at the next unlock or rewrite (an older version's `.rotating` too).
+- **The rest of the review** (low severity):
+  - deleting a bundle no longer wipes another bundle's local state when
+    the provider renames header objects (only the id this folder is
+    registered with is cleaned up);
+  - the GUI's Make sync bundle no longer deletes a bundle that appeared
+    at the destination after its check;
+  - GUI exports create files the way `luksbox get` does (parent folder
+    bound, no link followed, system folders refused, 0600), commit them
+    when complete and remove the partial file on error; a folder export
+    stops instead of replacing a file when two vault names collide on a
+    case-insensitive file system, and never reuses an existing folder;
+  - names chosen by others (conflict copies, vault entries, device and
+    lease labels) are shown without control characters in the CLI's
+    merge, verify, get, status and conflict messages and in the GUI's
+    Versions view, sync notices and toasts (R15-I4 regression);
+  - the GUI says when `LUKSBOX_SYNC_STATE_DIR` or
+    `LUKSBOX_NO_AUTO_ANCHOR` changes rollback detection, and neither
+    front end keeps sync state under a relative `HOME` /
+    `XDG_DATA_HOME`;
+  - a GUI create refuses a leftover `.meta-bak`, `.header-bak` or
+    `.hybrid` beside the new vault instead of deleting it on failure;
+  - `luksbox sync gc --grace-days 0` needs `--yes` (two runs back to
+    back removed the two-pass safety); `--dry-run` is unchanged;
+  - the CLI moves unlock secrets given in the environment
+    (`LUKSBOX_PASSPHRASE`, `LUKSBOX_NEW_PASSPHRASE`,
+    `LUKSBOX_SEED_PASSPHRASE`, `LUKSBOX_SLOT_PASSPHRASE`,
+    `LUKSBOX_TPM_PIN`, `LUKSBOX_FIDO2_PIN`) out of its environment at
+    start-up, and the GUI strips them from its mount helper's, so a
+    background mount and FUSE-T's NFS server and mount tool no longer
+    inherit them; on Unix the value is also overwritten in the process's
+    initial environment block, which Linux shows to every process of the
+    user in `/proc/<pid>/environ`;
+  - the lock `luksbox umount` waits on is opened with `O_NOFOLLOW` and
+    checked against the inode the mountpoint hardening recorded, and
+    `umount` now waits on a lock file only this user can open (the
+    per-user temporary folder on macOS, `$XDG_RUNTIME_DIR` on Linux):
+    another local user holding a lock on the mountpoint folder made it
+    wait its full two minutes;
+  - an MVK rotation or file list resize of a vault opened through a
+    symbolic link renamed the new copy over the link, leaving the file it
+    points to as it was (after a rotation, a whole copy under the old
+    master key); the copy now replaces that file and the link is kept;
+  - sync bundles: a shard or area folder moved away while the bundle was
+    open received the next writes outside the bundle (the open folder
+    handle was reused); a moved area is refused and a shard is opened
+    again; on Windows an object with a second name (hard link) is now
+    refused when read, as on Unix;
+  - a GUI export killed mid-copy left its `.luksbox-export-*.part`
+    (plaintext, owner-only) behind; the next export into that folder
+    removes it (only ours: owned by this user, a regular file, from a
+    process that no longer runs);
+  - saves no longer leave plaintext copies of the file tree in freed
+    memory, MVK rotation scrubs free slots past the end of the saved
+    data area, and growing a bundle's file list region pads the newly
+    covered part with fresh random bytes;
+  - a folder listing that fails part way is an error, not a short
+    listing (false rollback reports on network or iCloud folders).
+- **macOS: the opt-in sandbox of the GUI's FUSE-T helper
+  (`LUKSBOX_SANDBOX_HELPER=1`) could not work.** The profile did not
+  parse on macOS 26 (operations that no longer exist stop the whole
+  profile) and had no rule for a rollback anchor outside the vault
+  folder. Rewritten with `(param ...)` rules and checked on macOS 26 /
+  FUSE-T 1.2.9 (mount, I/O, unmount, anchor elsewhere): writes only in
+  the folders of the vault, its header and its anchor, the mountpoint
+  itself instead of its parent folder, exec of the helper, FUSE-T's NFS
+  server and the NFS mount tools only.
+- **`cargo audit`: RUSTSEC-2026-0387 (`crypto-bigint` 0.5.5) and
+  RUSTSEC-2026-0385 (`ctutils` 0.4.2)**, timing variability in code
+  meant to be constant-time. `ctutils` 0.4.8 (via `ml-kem`); `p256`
+  0.14 (crypto-bigint 0.7.10) for the FIDO2 PIN-protocol key agreement
+  in `luksbox-fido2::protocol` (the hardware path uses libfido2, which
+  does its own); and `tss-esapi` without its default `abstraction`
+  feature, which the TPM keyslot never used and which pulled
+  `elliptic-curve` 0.13 / `ecdsa` / `x509-cert` (on the 0.13 line with
+  crypto-bigint 0.5). The `fuzz/` lockfile follows.
+- **tpm2-tss 4.2.0 -> 4.2.1 in every build that bundles it** (the static
+  FIDO2 + TPM CLI, the Linux `bundled-tpm` lanes and Windows). 4.2.1
+  fixes nine advisories (GHSA-h664-qxhh-gx3w and eight more whose CVEs
+  are pending), mostly missing length checks on TPM responses in the
+  TCTI, SYS and MU layers. The release's bundled-library gate refused
+  4.2.0 once 4.2.1 was out. New SHA-256 pins for the three archives;
+  CI and release caches are renamed so no old vendored build is reused.
+
+- **Audit round 16** (sync bundles and a full-workspace sweep; report in
+  `docs/SECURITY_AUDIT_ROUND_16.md`). Fixed in this revision:
+  - a header recovered from its `.header-bak` mirror was written back
+    as a new header state (generation + 1), so an attacker who corrupted
+    the live header and planted a pre-revocation mirror got the old
+    keyslot table past the rollback anchor on the second open (R16-01;
+    the recovered header is now re-established byte for byte);
+  - `shrink` (or shrink on close) after a write that failed on the size
+    limit or a full disk left a free-list entry past the end of the
+    file, and the vault refused to open afterwards (R16-02);
+  - a FIFO planted at a mirror, hybrid sidecar or anchor path stalled
+    the open (R16-14); `rescue_if_replaced` copied a vault opened
+    through a symlink after every save (R16-16); `export_external_header`
+    accepted a header with a gap between its metadata region and its
+    data (R16-15); the all-zero hardware-factor check is constant time
+    (R16-20).
+  - Sync bundles: an incomplete commit (a device that died mid-upload,
+    an object the service never delivered) no longer locks every device
+    read-only for good, the first complete head is used and the pending
+    one reported (R16-03); a session that cannot publish (read-only, or
+    a commit is missing) shows the changes this device saved and never
+    uploaded, reports them, and includes them in an export (R16-04);
+    a publish that failed in a background mount is remembered and
+    reported at the next open and in `sync status` (R16-08); header
+    objects are capped (R16-05), lease listings are not silently cut
+    (R16-06), more than 256 device identities no longer produce a
+    commit every reader rejects (R16-07), every per-device state folder
+    is private (R16-09), no state is ever written under the working
+    folder when no data folder is known (R16-10), the rollback-detection
+    opt-outs (`LUKSBOX_NO_AUTO_ANCHOR`, `LUKSBOX_SYNC_STATE_DIR`) are
+    announced (R16-12), the FUSE-T background mount's parent no longer
+    publishes or closes the lease under the running mount (R16-13), and
+    the "cannot be rebuilt, discard" message no longer tells a user in
+    the middle of a sync to discard changes (R16-18).
+  - `luksbox merge` refuses a base that is newer than one of the copies
+    (R16-11): with such a base the merge silently took the base's older
+    content and dropped files, then raised the generation past the
+    anchor.
+  - `luksbox revoke` on a bundle says that the master key is unchanged
+    and how to rotate it (R16-17).
+- **`luksbox sync export --snapshot <id>`** writes an earlier version
+  of a bundle to a `.lbx`: the way out when the newest version's objects
+  arrived damaged (R16-22).
+- New regression tests (`round16_findings.rs` in `luksbox-format`,
+  `luksbox-vfs`, `luksbox-sync`; one in `luksbox-merge`), six fuzz
+  targets for the sync layer with AFL++ mirrors, and
+  `scripts/fuzz_sync.sh`.
+
+### Performance
+
+- **Sync bundles write and read their pages concurrently.** A save
+  seals and writes a batch of pages eight at a time to the local outbox,
+  and a publish reads them back and writes them to the bundle the same
+  way (`LocalStore::put_many` / `get_many`, `ObjectStore::create_many`;
+  Apple platforms keep their ordered outbox path). Every object is
+  still flushed before the record or manifest that names it. On
+  Windows 11 (NVMe, Defender on, MSVC release build), 512 MiB put /
+  get: 4 MiB pages 101 / 183 -> 151-160 / 208-213 MB/s, 1 MiB pages
+  65 / 146 -> 118-129 / 205-212 (`docs/PERFORMANCE.md`,
+  `scripts/bench_transfer.ps1`).
+- **Hardware AES on Apple Silicon and Linux arm64.** The `aes` and
+  `polyval` crates under AES-256-GCM-SIV (the default) and AES-256-GCM
+  ran their software implementation on 64-bit ARM: they need the
+  `aes_armv8` / `polyval_armv8` cfgs, now set in `.cargo/config.toml`
+  for `aarch64-apple-darwin` and `aarch64-unknown-linux-{gnu,musl}`. On
+  an M5 Max, 512 MiB: `luksbox put` 148 -> 393 MB/s, `get` 167 -> 574
+  MB/s; a FUSE-T mount writes 151 -> 423 MiB/s and reads 181 -> 822
+  MiB/s; `--hide-sizes` writes 42 -> 184 MB/s. Same bytes on disk (the
+  AEAD known-answer tests pass with both), constant-time either way. A
+  `RUSTFLAGS` variable replaces these per-target flags: add the cfgs to
+  it.
+- **macOS (FUSE-T): closing a file no longer saves the whole vault.**
+  The macOS NFS client behind FUSE-T sends a COMMIT, an `fsync`, at
+  every close, and each one rewrote the metadata region and its mirror
+  (128 MiB with the default region): 8 files/s, about 125 GiB written to
+  copy 1 000 small files. Without `--sync`, an `fsync` that comes less
+  than a second after the last save asks for a save within that second
+  instead: 1 000 files of 1 KiB in 1.7 s (573 files/s). An `fsync` on a
+  FUSE-T mount is therefore durable within a second rather than on
+  return; `--sync` (GUI: Eager flush) keeps every operation durable on
+  return.
+- **Sync bundles on macOS: one drive-cache flush per save instead of
+  per object.** `File::sync_all` is `F_FULLFSYNC` on Apple platforms
+  (4.1 ms per 1 MiB object on an SSD, against 1.0 ms for
+  `F_BARRIERFSYNC`): bundle objects now get `F_BARRIERFSYNC` and each
+  folder sync one `F_FULLFSYNC`, local records likewise, with the same
+  ordering and crash guarantees. 1 MiB pages: saves 46 -> 80 MB/s,
+  publishes 200 -> about 950 MB/s.
+- **Opening a long-lived bundle is linear in its history** (it was
+  quadratic: a fixed-point pass per commit, a linear search per parent,
+  a page listing per completeness check).
+- **`luksbox put` and `get` take whole folders.** A folder goes in or
+  out with one unlock and one save: 521 files in 0.8 s, where one `put`
+  per file took 0.7 s each (345 s for 500 files), the unlock and the
+  128 MiB save being paid for every file. Symbolic links and special
+  files are skipped, never followed; names from the vault that could
+  leave the destination folder are refused; `get` writes a new folder
+  (0700, files 0600) and refuses an existing one.
+- **Writing into a vault is about 1.5x faster.** A new 4 KiB chunk was
+  first written encrypted as zeros, read back and decrypted, then
+  encrypted and written again with its data: three encryptions and
+  three disk operations per 4 KiB. A chunk a write covers is now
+  written once. Vault I/O also uses positioned reads and writes (one
+  system call per chunk instead of a seek plus a read or write).
+  512 MiB through `luksbox put`: 169 MB/s before, 241 MB/s now
+  (AES-256-GCM-SIV, unlock included); figures for every vault kind in
+  `docs/PERFORMANCE.md`.
+- **Writing no longer slows down as a vault fills up.** Every write that
+  grew a file re-serialized the whole directory tree to check that the
+  metadata would still fit, so its cost grew with the number of files:
+  importing many files was quadratic. The exact check now runs only
+  when a conservative upper bound of the growth since the last one
+  could reach the limit. In a vault of 20 000 files, `put` of 64 MiB:
+  5.0 s before, 0.96 s now; 20 000 small files through a mount: 45 s
+  before, 7 s now.
+
+### Fixed
+
+- **Windows: `luksbox mount` of a sync bundle in the background.** It
+  needed `--foreground`. The `mount` process unlocks the bundle, ends
+  its own session (publishing what the open merged), and hands the key
+  to the hidden mount process over the existing pipe (hand-off protocol
+  v3: version byte, then the 32-byte key); that process opens its own
+  sync session with the key, every header checked against it, and
+  publishes while mounted and at unmount. Its environment keeps the two
+  non-secret sync settings (`LUKSBOX_SYNC_STATE_DIR`,
+  `LUKSBOX_DEVICE_LABEL`) so it acts as the same device; unlock secrets
+  are still removed. Test:
+  `background_mount_of_a_sync_bundle_publishes_at_umount`.
+- **A vault with a small file list region could stop saving for good.**
+  The list of free space is saved in the region, and deleting,
+  truncating or overwriting a large file (whose chunk list is not in
+  the region) moved all its slots there, with no check: from then on
+  every save failed (`metadata blob is larger than the metadata
+  region`; the file could not even be deleted with `luksbox rm`, and a
+  mount lost every change at unmount). A save that cannot hold the whole
+  list now leaves out the free slots at the end of the data area, then
+  keeps the lowest-numbered slots that fit; the rest stay reusable and
+  are found again at the next open. `luksbox size` shows the room the
+  list may take apart ("plus up to N for the list of free space"),
+  shrinking the region below it is refused up front, and a truncate that
+  would move a large file's chunk list into a full region is refused.
+- **A write that failed part way could make a chunk it already rewrote
+  unreadable** (a full disk, the vault's maximum size, an unreadable
+  chunk further on): the chunk was rewritten in place under a new
+  generation the file never recorded. Each rewritten chunk is recorded
+  as soon as it is written; the file keeps its size and its chunks read
+  back with their old or new contents. Truncate likewise.
+- **macOS (FUSE-T): `luksbox umount` returned before the vault was
+  saved**, so `luksbox umount mnt && luksbox ls vault.lbx /` failed with
+  "vault locked by another process" (about 0.4 s on an SSD, more on slow
+  storage) and switching the Mac off right after `umount` could lose the
+  last changes. The wait added for the libfuse backend (below) now
+  covers FUSE-T: CLI mounts, the wizard and the GUI's mount helper.
+- **Ctrl-C with two mounts in one process (libfuse backend)**: once the
+  first mount ended, a later Ctrl-C exited at once although the other
+  still had unsaved changes. Every mount the process serves is now
+  unmounted and saved on Ctrl-C, SIGTERM or suspend.
+- **Sync bundles could not be kept on exFAT** (the usual format of a USB
+  stick or SD card shared with Windows): exFAT has neither an exclusive
+  rename nor hard links, the two ways the store installs an object
+  without ever replacing one, so `sync convert` failed with "Operation
+  not supported" and nothing could be saved. It now reserves the name
+  with an exclusive create and renames the finished file over its own
+  placeholder (an empty placeholder left by a crash is reused). Checked
+  on exFAT and FAT32 volumes: vaults (put, get, resize, a FUSE-T mount)
+  and bundles shared by two devices.
+- **Sync bundles**:
+  - one damaged object makes its commit incomplete (skipped) instead of
+    failing every open on every device;
+  - a publish that failed after writing its commit is finished with the
+    same commit number at the next publish, never re-numbered (which
+    every device reported as two installations sharing an identity);
+  - objects are installed with an exclusive rename (`renameatx_np` /
+    `renameat2`), and temporary files left by an interrupted write,
+    which could lock a device out of its own object, are removed at the
+    next writable open;
+  - with three or more heads, the later ones were merged two-way (the
+    graph was read once); replaying local changes that changed nothing
+    left a record naming deleted outbox objects, and every later open
+    failed ("a staged page is missing from the outbox");
+  - a newest commit whose merging commits were garbage-collected was
+    seen as a separate head and merged without a base;
+  - versions not merged because their common ancestor has not arrived,
+    and a delete that kept another bundle's local state, are now
+    reported by the CLI and the GUI; an upload that stopped with an
+    internal error during a mount no longer makes the unmount skip its
+    upload in silence (the changes, saved on this device, go up at the
+    next open, and the message says so).
+- **GUI: the Secure Enclave choices were offered when the Secure Enclave
+  could not be used** (a build without `--features hardware`, or a Mac
+  without one): the whole create or enroll form could be filled in
+  before it was refused. They are greyed out, with the reason on hover.
+- **macOS: a locally built FUSE-T binary aborted at launch** ("Library
+  not loaded: @rpath/libfuse-t.dylib") unless `DYLD_FALLBACK_LIBRARY_PATH`
+  was set: the CLI and GUI build scripts add FUSE-T's library folder to
+  the rpath, as FUSE-T's own `fuse-t.pc` asks. Release bundles are
+  unchanged (dylibbundler).
+- **The test scripts ran on Linux only.** `scripts/cli_scenarios.sh`,
+  `scripts/tui_scenarios.sh` and `scripts/bench_transfer.sh` also run
+  with macOS's stock bash 3.2 and BSD tools, and the TUI script runs its
+  mount steps through FUSE-T instead of skipping them. The GUI scenario
+  no longer fails in optimized builds (its double-click landed while the
+  import's background work still changed the browser).
+
+- **macOS CI and release builds: FUSE-T install**. Recent Homebrew
+  refuses casks from a third-party tap until they are trusted
+  ("Refusing to load cask macos-fuse-t/cask/fuse-t from untrusted
+  tap"); the workflows now run `brew trust --cask
+  macos-fuse-t/cask/fuse-t` (this one cask, not the whole tap) before
+  installing it. BUILDING.md, the release notes and the "mount support
+  was not compiled in" message give the same step.
+- **macOS release build: macFUSE install** ("Cask 'macfuse' is
+  unavailable: No Cask with this name exists" on the macOS 15 runner).
+  The step reads Homebrew metadata from local taps
+  (`HOMEBREW_NO_INSTALL_FROM_API`) and that runner has no local
+  homebrew/cask; macFUSE now installs from Homebrew's cask API and
+  clones the tap only if that fails.
+- **GUI: vault path fields** (Unlock vault, the create form's Vault
+  path): the text was drawn against the top edge of the field, and the
+  unlock screen's path was in a small monospace font. Both now use the
+  body font, centered in the field with a margin.
+
+- **`luksbox umount` returned before the vault was saved.** The mount
+  saves and releases the vault after the kernel lets go of the
+  mountpoint, so `luksbox umount mnt && luksbox ls vault.lbx /` failed
+  with "vault locked by another process", and switching the computer
+  off right after `umount` could lose the last changes. `umount` now
+  waits (up to 2 minutes) until the mount has saved and released the
+  vault.
+- **A passphrase in `LUKSBOX_PASSPHRASE` could still hang the command.**
+  With stdin an open pipe that sends nothing (an `ssh` session, a CI
+  step, a `while read` loop), the CLI waited forever for a passphrase
+  line on stdin. It now reads stdin only when data is waiting there;
+  the "ambiguous passphrase source" error (both a pipe and the
+  variable) says to use `< /dev/null` in loops.
+- **`luksbox extract` on a `--hide-sizes` vault kept the padding.** The
+  recovered file had the zeros of the size padding after its content,
+  even when every chunk was intact; it is now cut to the real size
+  whenever chunk 0 (which holds it) is readable.
+- **Terminal prompts without a terminal** (deniable commands, which
+  read secrets from the terminal only, run from a script) failed with
+  "No such device or address (os error 6)"; they now say a terminal is
+  needed.
+- **Wizard (`luksbox wizard`):**
+  - a background mount of a sync bundle no longer has the parent
+    process publish and close the lease under the running mount
+    (macOS FUSE-T);
+  - "Rotate master volume key" and adding a post-quantum keyslot are
+    refused for a sync bundle (rotation wrote pages under keys the
+    bundle does not use; the post-quantum sidecar went outside the
+    bundle and the slot could never unlock), and revoking on a bundle
+    shows the same warning as `luksbox revoke`;
+  - an aborted PANIC no longer reports "vault was destroyed";
+  - a failed "Copy a local file in" (size limit, full disk) no longer
+    leaves a truncated file that the next save keeps;
+  - an error in "Manage keyslots" (for example declining the "I have
+    stored the passphrase" question) returns to the keyslot menu
+    instead of closing the vault;
+  - path prompts accept `~/` and pasted quotes, and prompts with a
+    default no longer pre-fill it (typing a path after the pre-filled
+    `vault.lbx` produced `vault.lbx/home/...`);
+  - "Copy a file out" asks before replacing an existing local file;
+  - directory listings are sanitized like `luksbox ls` (terminal
+    escape sequences in file names);
+  - the anchor question is skipped for a sync bundle (the CLI refuses
+    `--anchor` there);
+  - creating a deniable TPM vault asks for the TPM PIN twice;
+  - the maximum size chosen for a single-slot TPM vault is applied
+    (it was ignored);
+  - adding a post-quantum keyslot writes the `.kyber` seed first and
+    the keyslot table last: a seed path that fails (a missing folder)
+    no longer leaves a keyslot that can never unlock;
+  - a second foreground mount in one run is ended by Ctrl-C (Ctrl-C
+    unmounted the first mountpoint and the wizard hung on the second);
+    a background mount after a foreground one says why it mounts in the
+    foreground instead of failing after all the questions;
+  - the "mounting in the foreground" line comes after the last
+    question; Enter at the maximum-size question keeps the exact
+    current limit (it stored a rounded value); a new passphrase keyslot
+    defaults to the vault's strongest key-derivation preset, as
+    `luksbox enroll` does; rotation refuses TPM, Secure Enclave and
+    post-quantum slots before asking for any credential; an error after
+    unlocking a sync bundle no longer leaves its session and lease open;
+  - a rotation stopped before re-encrypting (a wrong anchor, a refused
+    slot, an aborted question) and a mistyped mountpoint keep the vault
+    open (both closed it, so the user had to unlock again); the mount
+    questions are asked before the vault is handed to the mount;
+  - in recovery mode, "Manage keyslots" and "Rotate" are refused with a
+    reason (they reopened the vault without recovery mode, hit the same
+    damage and closed it);
+  - a background mount on Linux says that the wizard ends there (the
+    mount lives on in its own process).
+- **`luksbox get` of a folder on Windows** skips, and reports, vault
+  entries whose names Windows cannot create (`12:30.log` from a Linux
+  vault, `?`, `*`, reserved names such as `CON`) instead of stopping.
+  The rules live in one function shared with the GUI
+  (`luksbox_core::file_util::windows_name_problem`), unit-tested on
+  every platform.
+- **`luksbox enroll --kind tpm2-pin`** asks for the PIN as a PIN
+  (twice, no passphrase strength check, `LUKSBOX_TPM_PIN` for scripts).
+- **GUI:**
+  - dropping a folder that contains the open vault onto the browser no
+    longer imports the vault into itself (the copy never ended and
+    filled the disk on Linux and macOS);
+  - creating a vault asks for the passphrase twice (a typo made a
+    vault nobody could open);
+  - closing the window while an operation runs waits for it instead of
+    killing it halfway (an in-place master-key rotation of a
+    detached-header vault was left half re-encrypted), and closing with
+    a vault open locks it first, so a sync bundle uploads its last
+    changes and releases its lease;
+  - Esc cancels only the authenticator-touch waits; for any other job
+    it showed "cancelled" while the job went on with the vault;
+  - Delete asks for confirmation and removes a folder with its content;
+  - an export replaces an existing file only once the new copy is
+    complete, and a failed export no longer leaves a partial file;
+  - a sync bundle publishes on schedule while the window is idle;
+  - master-key rotation is no longer offered for a sync bundle;
+  - "Make sync bundle..." runs in the background (it froze the window
+    for minutes on a large vault), and a conversion that fails removes
+    its half-made bundle folder;
+  - Lock uploads a sync bundle's last changes in the background (the
+    window froze for the whole upload); quitting waits for that upload;
+  - large folders scroll smoothly (only the rows in view are drawn,
+    and the listing is no longer copied on every repaint); the vault
+    size dialog and the recent list no longer recompute or stat on
+    every repaint (an unreachable network share stalled the window);
+  - an import skips, and reports, entries whose name already exists or
+    is not accepted by the vault instead of stopping at the first one;
+  - a folder entry that cannot be read is listed (size 0) and reported
+    instead of hiding every entry after it;
+  - the macOS FUSE-T mount helper is given the vault's anchor and the
+    "Eager flush" choice (both were dropped, leaving a gap in rollback
+    detection for writes made through that mount);
+  - "Mount as volume..." is disabled in a build without mount support
+    (the failed mount closed the vault);
+  - a vault whose header-v3 switch or maximum size failed at create is
+    opened and added to Recent, with a warning saying what to redo (it
+    was reported as a failed create, and a sync bundle being created was
+    deleted);
+  - a folder export on Windows skips, and reports, entries Windows
+    cannot name (and symbolic links) instead of stopping at the first;
+  - "+ Add folder..." imports a folder with its content (until now only
+    by drag and drop), "+ Add files..." takes several files selected
+    together in the dialog (it took one per dialog), and names sort
+    without regard to case;
+  - toasts no longer take the clicks meant for the page: their area
+    stretched to about 600 x 400 px in the lower right, and a stack of
+    several toasts (long ones wrapped) climbed to the top of the window,
+    so for five seconds Lock, Unlock and the rows under them did nothing
+    (egui gives a click to the topmost widget under the pointer, even in
+    a non-interactive area). The area now keeps the size of the toasts,
+    at most the three newest and 400 px wide;
+  - every page opens at its top: the pages shared one scroll position,
+    so Keyslots opened scrolled to wherever the create form had been
+    left, with the slot list and its buttons out of sight;
+  - "New folder" takes the name at once and Enter creates it (it needed
+    a click in the field and on Create), and the message names the full
+    path in a subfolder;
+  - "Make sync bundle..." asks for the folder as a typed path when no
+    file dialog is available (it only showed an error);
+  - the "file list is full" warnings no longer suggest a region larger
+    than 64 MiB, the maximum;
+  - a deniable vault's master key can be rotated (Keyslots > Rotate
+    master key; in the CLI `luksbox deniable-rotate` and in the wizard,
+    both new): the code existed but the button was never offered (the
+    page said "No populated keyslots", or pointed at the CLI, which
+    cannot rotate one either). The passphrase is typed twice and checked
+    against the encrypted slot before anything changes, because the
+    format re-wraps the slot with whatever is typed and a typo would
+    lock the vault for good; the KDF strength stays the one the vault
+    unlocks with. A refused rotation leaves the vault open. The modal
+    says, and asks to confirm, that every other slot of the vault stops
+    working (rotation keeps only the slots whose credentials it has, and
+    a deniable vault cannot show whether others exist);
+  - the create form's size note and minimum follow the chosen file list
+    region (they always assumed 64 MiB).
+- **Filling a vault's metadata region lost the last import.** New
+  files were refused only when data was written, using a size estimate
+  that left out what current vaults store for each entry (mode, link
+  count, symlink target). Thousands of small files, or any number of
+  empty files and folders, filled the region unnoticed, and the save
+  at the end failed with "metadata blob is larger than the metadata
+  region", dropping everything since the previous save. The estimate
+  now matches what is saved, and new files, folders and links are
+  refused ("no space left on device") while the region still holds
+  them; deletes are never refused.
+- **`luksbox put` into a folder.** A destination of `/` or ending with
+  `/` receives the file or folder under its own name (`put vault.lbx
+  photo.jpg /` failed with "empty inner path"). An existing folder
+  named without the `/` is still refused, now with a hint to add it, so
+  running the same folder `put` twice cannot nest a second copy.
+- **GUI vault header on narrow windows.** The vault name, folder and
+  cipher no longer run into the buttons: the name is shortened with an
+  ellipsis next to Lock, and the buttons wrap onto a row of their own.
+- **GUI file dialogs with newer Linux desktop portals.** Recent
+  xdg-desktop-portal versions refused the GUI ("Unable to open
+  /proc/<pid>/root"): the GUI makes itself non-dumpable so other
+  processes cannot read its memory, which also hides that path. Only the
+  `zenity` fallback, where installed, could show a dialog. Dialogs now
+  open from a short-lived helper process of the same binary, which holds
+  no keys, so the native file chooser works and the GUI keeps its
+  protection.
+- **Creating a vault did not force it to disk.** `create` wrote the
+  header and metadata region without `fsync` on the file or its folder;
+  a crash right after it could leave an incomplete vault. Both are
+  synced now (inline and detached headers, deniable vaults included).
+
+### Changed
+
+- `Container` can be opened from caller-supplied storage
+  (`open_external`, used by sync bundles; no sidecar mirrors, no
+  path-based writes) and read-only (`set_read_only`,
+  `Vfs::open_read_only`: every write path refused, nothing written on
+  drop). New `Vfs::raise_generation_to` (used by `luksbox merge`);
+  `hybrid_sidecar::read_sidecar_bytes` is public.
+- `docs/CRYPTO_SPEC.md` sections 3.1, 3.2, 3.3 and 3.9 brought back in
+  line with the code (all 28 slot kinds and AAD V4, every HKDF label
+  with its salt, the SEP region in the header, current line
+  references); a missing code fence that flipped every later code block
+  is fixed. Stale comments in `keyslot.rs`, `deniable.rs` and
+  `chunk.rs` corrected.
+- **From the macOS review of 2026-11-08, what scripts and users notice**
+  (details in the entries above):
+  - `luksbox merge` refuses more: copies of different vaults or under
+    different master keys, a second file with an older keyslot table
+    (it prints the command the right way round), differing keyslot
+    tables of one generation unless `--keep-theirs-keyslots` (new flag),
+    a rollback against this device's anchors, and `--header`. It no
+    longer creates or moves anchors, and removes its partial output when
+    it fails. The conflict-copy hint now reads `luksbox merge "<copy>"
+    "<vault>" -o merged.lbx`.
+  - `luksbox sync convert` refuses a rolled-back vault.
+  - `luksbox sync gc --grace-days 0` needs `--yes` (new flag);
+    `--dry-run` does not.
+  - `luksbox size` and the GUI's Vault size: "File list: N% full" counts
+    what new entries are refused on; a second line ("plus up to ... for
+    the list of free space") shows the room the free list may take, and
+    a smaller region must leave room for it, so shrinking can be refused
+    for vaults that held large files. Truncating a file over 1 MiB to
+    1 MiB or less can fail with ENOSPC in a nearly full region.
+  - FUSE-T mounts without `--sync`: an `fsync` is durable within a
+    second instead of on return. `luksbox umount` (FUSE and FUSE-T)
+    returns only once the mount has saved, and for a bundle published,
+    into the folder (up to two minutes).
+  - Sync bundles: a device refuses to open for writing when the newest
+    version it saw is incomplete ("the newest version this device has
+    seen ... is not complete in the bundle"); concurrent versions whose
+    common ancestor has not arrived stay separate with a warning.
+  - The CLI takes unlock secrets given in the environment out of its
+    environment at start-up; a program that wrapped `luksbox` and read
+    them back from its environment no longer can.
+  - The opt-in sandbox for the GUI's FUSE-T helper takes new `-D`
+    parameters (`ANCHOR_DIR`, `MOUNTPOINT`, `HELPER`; `MOUNTPOINT_DIR`
+    is gone): a custom profile must be updated.
+  - A deniable vault's resize or rotation copy is a hidden keyed
+    `.<hex>.tmp`, no longer `<vault>.rotating`.
+  - Builds for 64-bit ARM set `--cfg aes_armv8 --cfg polyval_armv8`
+    (`.cargo/config.toml`); a `RUSTFLAGS` variable replaces them, so a
+    build that sets one must add them (`scripts/static_fido2_tpm_alpine.sh`
+    does).
+
 ## [v0.6.1] - 2026-10-13
 
 First stable release of the v0.6 line. There is no stable v0.6.0: this

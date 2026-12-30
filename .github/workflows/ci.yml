@@ -9,7 +9,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [v0.7.x-sync]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -110,10 +110,10 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          # `-tss420`: tpm2-tss 4.1.3 -> 4.2.0. tss-esapi-sys declares no
+          # `-tss423`: tpm2-tss 4.2.1 -> 4.2.3. tss-esapi-sys declares no
           # rerun-if-* triggers, so an old cache would keep the old
           # vendored tpm2-tss despite the new staged source.
-          shared-key: ci-test-tss420-${{ matrix.profile }}
+          shared-key: ci-test-tss423-${{ matrix.profile }}
       - name: Linux deps
         uses: ./.github/actions/apt-install
         with:
@@ -185,8 +185,28 @@ jobs:
           packages: |
             pkg-config libfido2-dev libssl-dev libudev-dev zlib1g-dev
             libtss2-dev libclang-dev clang
+            swtpm swtpm-tools libtss2-tcti-swtpm0
       - name: Run ${{ matrix.profile }} tests
         run: ${{ matrix.cmd }}
+      # TPM 2.0 sync bundles through the real binary (tests/tpm_bundle.rs)
+      # against swtpm: TCTI_NAME_CONF is set for this step only, so no
+      # other test sees a TPM. FIDO2 is the debug build's software key.
+      - name: TPM sync bundle tests (swtpm)
+        if: matrix.profile == 'workspace-hardware'
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          mkdir "$work/tpm"
+          swtpm socket --tpm2 --tpmstate dir="$work/tpm" \
+              --server type=unixio,path="$work/tpm.sock" \
+              --ctrl type=unixio,path="$work/tpm.sock.ctrl" \
+              --flags not-need-init,startup-clear --daemon
+          for _ in $(seq 50); do
+              [ -S "$work/tpm.sock" ] && [ -S "$work/tpm.sock.ctrl" ] && break
+              sleep 0.1
+          done
+          TCTI_NAME_CONF="swtpm:path=$work/tpm.sock" \
+              cargo test -p luksbox-cli --features hardware --test tpm_bundle
 
   # ---- macOS (Apple Silicon) ----------------------------------------------
   # The test suite on macOS, which no other job runs. Builds the FUSE-T
@@ -206,7 +226,7 @@ jobs:
   # gates like on Linux and Windows.
   test-macos:
     name: test macOS (FUSE-T)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -229,6 +249,10 @@ jobs:
           # FUSE-T: luksbox-fuse-t (a workspace member) needs its headers
           # and fuse-t.pc to build.
           brew tap macos-fuse-t/homebrew-cask
+          # Homebrew refuses casks from third-party taps until they are
+          # trusted ("Refusing to load cask ... from untrusted tap").
+          # Trust this one cask, not the whole tap.
+          brew trust --cask macos-fuse-t/cask/fuse-t
           brew install --cask fuse-t
           FUSE_PC_PATH=""
           for cand in /usr/local/lib/pkgconfig /opt/homebrew/lib/pkgconfig; do
@@ -389,6 +413,17 @@ jobs:
         # path, accept 8.3 short names. Needs no WinFsp; lives in this job
         # to reuse its Windows runner.
         run: cargo test --release -p luksbox-core --test windows_extract_junction
+      - name: Run sync bundle tests on Windows (luksbox-sync, CLI sync/merge)
+        shell: pwsh
+        # The Windows bundle store (crates/luksbox-sync/src/fs_store_win.rs)
+        # is compiled only here: its unit tests cover junctions, hard
+        # links, folder pinning, sharing-violation retries, temporary-file
+        # sweeping and real Cloud Files placeholders (OneDrive Files
+        # On-Demand), and the rest of the crate's suite runs through it.
+        # Needs no WinFsp; lives in this job to reuse its Windows runner.
+        run: |
+          cargo test --release -p luksbox-sync
+          cargo test --release -p luksbox-cli --test sync_bundle --test merge_safety
 
   # ---- Security regression spotlight (always-green gate) ------------------
   # Runs JUST the 26 security regression tests added during the audit
@@ -545,9 +580,9 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          # `-tss420`: see the test job; drops caches holding the old
-          # vendored tpm2-tss 4.1.3.
-          shared-key: ci-build-tss420-${{ matrix.target }}
+          # `-tss423`: see the test job; drops caches holding an older
+          # vendored tpm2-tss.
+          shared-key: ci-build-tss423-${{ matrix.target }}
       - name: Linux deps
         uses: ./.github/actions/apt-install
         with:
