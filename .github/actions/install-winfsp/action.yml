@@ -60,7 +60,11 @@ runs:
         }
         Write-Host "==> signed by: $subj"
 
-        $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait -PassThru
+        # F.Developer (headers and import libraries) is off by default in
+        # WinFsp's MSI, so a plain /quiet install leaves it out. Feature
+        # names are case-sensitive.
+        $features = 'F.Main,F.User,F.Developer'
+        $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart ADDLOCAL=$features" -Wait -PassThru
         if ($p.ExitCode -notin @(0, 3010)) { throw "WinFsp MSI install failed with exit code $($p.ExitCode)" }
 
         # An install that silently kept another version would make the
