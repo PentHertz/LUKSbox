@@ -20,7 +20,7 @@
 #   source <(scripts/setup_mingw_winfsp.sh /custom/sysroot)
 #
 #   # pin a specific WinFsp version:
-#   source <(scripts/setup_mingw_winfsp.sh --version 2.0.23075)
+#   source <(scripts/setup_mingw_winfsp.sh --version 2.2.26323)
 #
 #   # only print the env vars, never download:
 #   source <(scripts/setup_mingw_winfsp.sh --print-env)
@@ -134,14 +134,14 @@ if [[ -z "$DEFAULT_VERSION" ]]; then
         | sed -E 's/.*"v([0-9.]+)".*/\1/'
     )"
     if [[ -z "$DEFAULT_VERSION" ]]; then
-        log "    error: couldn't parse latest release tag, pin one with --version 2.0.xxxxx"
+        log "    error: couldn't parse latest release tag, pin one with --version 2.2.xxxxx"
         exit 1
     fi
     log "    latest is v$DEFAULT_VERSION"
 fi
 
 # WinFsp's MSI version naming differs from the git tag in some releases:
-# tag `v2.0` corresponds to file `winfsp-2.0.23075.msi`. The
+# tag `v2.2` corresponds to file `winfsp-2.2.26323.msi`. The
 # release-page asset list is the source of truth, scrape it.
 ASSET_NAME=""
 if [[ "$DEFAULT_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
@@ -161,7 +161,7 @@ if [[ -z "$ASSET_NAME" ]]; then
     exit 1
 fi
 
-# Some tags are short (`v2.0`) but the asset's path uses the short tag,
+# Some tags are short (`v2.2`) but the asset's path uses the short tag,
 # others use the full one. Try both forms.
 SHORT_VER="${ASSET_NAME#winfsp-}"
 SHORT_VER="${SHORT_VER%.msi}"

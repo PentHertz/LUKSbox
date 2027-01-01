@@ -1,0 +1,79 @@
+name: install-winfsp
+description: >-
+  Download the pinned WinFsp MSI, verify it (SHA-256 and Authenticode
+  signer) and install it: kernel driver, winfsp-x64.dll and the SDK that
+  winfsp_wrs_sys links against. The defaults below are the only WinFsp
+  pin in the workflows, so the version the mount tests run against, the
+  DLL in the portable .zip and the MSI embedded in LUKSboxSetup.exe are
+  always the same. Exports WINFSP_VERSION, WINFSP_TAG and WINFSP_MSI_PATH
+  into $GITHUB_ENV.
+inputs:
+  # To bump: change the three values together (SHA-256 of the release's
+  # winfsp-<version>.msi), and the version in NOTICE.
+  version:
+    description: Full WinFsp version, as in the MSI's file name.
+    required: false
+    default: "2.2.26323"
+  tag:
+    description: The winfsp/winfsp release tag that carries this MSI.
+    required: false
+    default: "v2.2"
+  sha256:
+    description: SHA-256 of winfsp-<version>.msi.
+    required: false
+    default: "36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19"
+runs:
+  using: composite
+  steps:
+    - name: Download, verify and install WinFsp
+      shell: pwsh
+      env:
+        VERSION: ${{ inputs.version }}
+        TAG: ${{ inputs.tag }}
+        SHA256: ${{ inputs.sha256 }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $msi = "$env:RUNNER_TEMP\winfsp-$env:VERSION.msi"
+        $url = "https://github.com/winfsp/winfsp/releases/download/$env:TAG/winfsp-$env:VERSION.msi"
+        Write-Host "==> downloading $url"
+        Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $msi -MaximumRetryCount 5 -RetryIntervalSec 10
+
+        # Defense 1: SHA-256 pin.
+        $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($hash -ne $env:SHA256.ToLowerInvariant()) {
+            throw "WinFsp MSI hash mismatch. expected: $env:SHA256 actual: $hash"
+        }
+        Write-Host "==> SHA-256 pin matches."
+
+        # Defense 2: Authenticode. WinFsp's MSI is signed by Bill
+        # Zissimopoulos's company NAVIMATICS LLC with an EV certificate;
+        # the other names are kept in case a future release rotates to a
+        # personal or project-named certificate. R15-J3: anchored on the
+        # CN, so "contains WinFsp somewhere in the subject" is not enough.
+        $sig = Get-AuthenticodeSignature -FilePath $msi
+        if ($sig.Status -ne 'Valid') {
+            throw "WinFsp MSI Authenticode invalid: $($sig.Status) - $($sig.StatusMessage)"
+        }
+        $subj = $sig.SignerCertificate.Subject
+        if ($subj -notmatch '(^|, )CN=(NAVIMATICS LLC|Bill Zissimopoulos|WinFsp)(,|$)') {
+            throw "WinFsp MSI signed by unexpected party: $subj"
+        }
+        Write-Host "==> signed by: $subj"
+
+        $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait -PassThru
+        if ($p.ExitCode -notin @(0, 3010)) { throw "WinFsp MSI install failed with exit code $($p.ExitCode)" }
+
+        # An install that silently kept another version would make the
+        # tests and the release artifacts use that one instead.
+        $root = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\WinFsp').InstallDir
+        foreach ($f in @('inc\winfsp\winfsp.h', 'lib\winfsp-x64.lib', 'bin\winfsp-x64.sys', 'bin\winfsp-x64.dll')) {
+            if (-not (Test-Path (Join-Path $root $f))) { throw "WinFsp install incomplete: $f missing under $root" }
+        }
+        $vi = (Get-Item (Join-Path $root 'bin\winfsp-x64.dll')).VersionInfo
+        $got = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
+        if ($got -ne $env:VERSION) { throw "installed winfsp-x64.dll is $got, expected $env:VERSION" }
+        Write-Host "==> WinFsp $got installed in $root"
+
+        "WINFSP_VERSION=$env:VERSION" >> $env:GITHUB_ENV
+        "WINFSP_TAG=$env:TAG" >> $env:GITHUB_ENV
+        "WINFSP_MSI_PATH=$msi" >> $env:GITHUB_ENV

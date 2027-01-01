@@ -1,8 +1,25 @@
-# CVEs naming a library bundled into the static FIDO2 + TPM build that NVD
-# has not analysed yet (no affected-version data), reviewed by hand and
-# found not to affect the pinned version. scripts/check_static_deps.py
+# CVEs naming a library bundled into the static FIDO2 + TPM build, the
+# Windows builds or the macOS builds, reviewed by hand and found not to
+# affect LUKSbox: either NVD has not analysed them yet (no affected-version
+# data) and the pinned version is fixed, or (OpenSSL) the bundled version
+# has the flaw but nothing LUKSbox ships reaches it. scripts/check_static_deps.py
 # fails on any such CVE that is not listed here. One CVE ID per line,
-# followed by the reason. Drop an entry once NVD has analysed the CVE.
+# followed by the reason. Drop an entry once NVD has analysed the CVE, or
+# once every bundled OpenSSL has the fix.
 
 CVE-2026-40947  libfido2 < 1.17.0, Windows DLL search path (YSA-2026-01); pinned 1.17.0 is fixed and the Linux build never loads webauthn.dll
 CVE-2024-29040  tpm2-tss FAPI Fapi_Quote verification (GHSA-837m-jw3m-h9p6), fixed in 4.1.0; the static build is configured with --disable-fapi
+CVE-2026-93689  WinFsp <= 2.2.26215, crash by a local user; pinned 2.2.26323 is newer
+CVE-2026-138262 WinFsp < 2.2.26323, kernel out-of-bounds write; pinned 2.2.26323 is fixed
+
+# OpenSSL 3.5.10 and 4.1.1, all rated Low, fixed in 3.5.11 / 4.1.2 (not
+# released on 2027-01-01). Checked against the functions that
+# tss2-esys.dll (Windows) and libfido2, luksbox and luksbox-gui (macOS)
+# import: no SSL/TLS, no CMS, no X509 path validation, no Base64.
+CVE-2026-72896  CCM nonce truncation; no CCM: tpm2-tss uses AES-CFB, libfido2 AES-CBC and AES-256-GCM
+CVE-2026-107495 CCM authentication with split AAD; no CCM, as above
+CVE-2026-120664 RFC 3779 certificate path validation cost; X509_verify_cert is not used
+CVE-2026-133887 RSA X9.31 signature verification; libfido2 verifies with PKCS#1 v1.5 padding, tpm2-tss verifies no RSA signature
+CVE-2026-136763 TLS renegotiation with GOST; no TLS
+CVE-2026-95690  DTLS handshake reassembly; no DTLS
+CVE-2026-121481 EVP_EncodeBlock with a length near INT_MAX (4.1 only); not used

@@ -330,24 +330,8 @@ jobs:
         with:
           shared-key: ci-windows-mount
       - name: Install WinFsp (kernel driver + SDK)
-        shell: pwsh
-        run: |
-          # Same install pattern as release.yml: chocolatey first, MSI
-          # fallback if the choco package is delisted or fails. The
-          # silent MSI install registers the kernel driver AND drops the
-          # SDK headers/libs winfsp_wrs_sys's build script reads from
-          # HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir.
-          $ErrorActionPreference = 'Continue'
-          choco install winfsp -y --no-progress
-          if (-not (Test-Path "C:\Program Files (x86)\WinFsp\inc\winfsp\winfsp.h") -and
-              -not (Test-Path "C:\Program Files\WinFsp\inc\winfsp\winfsp.h")) {
-              Write-Host "==> choco install didn't drop WinFsp SDK, falling back to direct MSI"
-              $msi = "$env:RUNNER_TEMP\winfsp.msi"
-              Invoke-WebRequest `
-                  -Uri "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi" `
-                  -OutFile $msi
-              Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait
-          }
+        # The version the release ships, pinned in that action.
+        uses: ./.github/actions/install-winfsp
       - name: Verify WinFsp install
         shell: pwsh
         run: |

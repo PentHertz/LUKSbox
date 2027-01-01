@@ -2,8 +2,9 @@ name: stage-tpm2-tss
 description: >-
   Stage everything the `bundled-tpm` cargo feature needs to compile
   tpm2-tss from source with MSBuild on a Windows runner: the tpm2-tss
-  source snapshot at a short path, an OpenSSL 3 install normalised to
-  the layout tpm2-tss's VS solution expects, and libclang for bindgen.
+  source snapshot at a short path, a pinned OpenSSL 3.5 LTS built from
+  source into the layout tpm2-tss's VS solution expects, and libclang
+  for bindgen.
   Exports TPM2_TSS_SOURCE_PATH and LIBCLANG_PATH into $GITHUB_ENV for
   the subsequent cargo build steps. Mirrors the manual recipe in
   BUILDING.md "TPM 2.0 keyslots"; the sharp edges (short path against
@@ -17,6 +18,12 @@ inputs:
       with scripts/stage_tpm2_tss.sh.
     required: false
     default: "4.2.3"
+  openssl-version:
+    description: OpenSSL release to build. Keep to a supported LTS branch
+      (https://openssl-library.org/source/); its libcrypto DLL ships in
+      the Windows artifacts. A bump needs its SHA-256 in $osslPins below.
+    required: false
+    default: "3.5.10"
 runs:
   using: composite
   steps:
@@ -121,65 +128,85 @@ runs:
         # b. OpenSSL 3 with x64 import libs: tss2-esys compiles with
         #    $(OpenSslDir)\include and links libcrypto.lib (plus
         #    libssl.lib since 4.1.4) from $(OpenSslDir)\lib (up to 4.1.3)
-        #    or $(OpenSslDir)\lib\VC\x64\MD (4.1.4+). Runner images and
-        #    the ShiningLight choco package lay their files out
-        #    differently, so normalise whatever is present into C:\ossl
-        #    with both shapes; install via choco only if nothing usable
-        #    is preinstalled.
-        function Find-Crypto([string[]]$roots) {
-            foreach ($r in $roots) {
-                foreach ($rel in @('lib\libcrypto.lib', 'lib\VC\x64\MD\libcrypto.lib')) {
-                    if (Test-Path "$r\$rel") { return @{ Root = $r; Lib = "$r\$rel" } }
-                }
+        #    or $(OpenSslDir)\lib\VC\x64\MD (4.1.4+); provide both.
+        #    Built from the official source tarball on purpose. The
+        #    OpenSSL on the runner image, and the unpinned choco package,
+        #    change branch without notice: v0.7.1 shipped 3.6.5, which
+        #    was already out of support. Shining Light's installers
+        #    cannot be pinned, each is deleted when the next one is out.
+        $osslVer = '${{ inputs.openssl-version }}'
+        $osslPins = @{
+            '3.5.10' = '809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03'
+        }
+        if (-not $osslPins.ContainsKey($osslVer)) {
+            Write-Error "no SHA-256 pin recorded for OpenSSL $osslVer; add it to the `$osslPins table in stage-tpm2-tss/action.yml"
+            exit 1
+        }
+        # NASM: without it OpenSSL falls back to table-based C code for
+        # AES, which is slower and not constant-time.
+        $nasmVer = '2.16.03'
+        $downloads = @(
+            @{ Url = "https://github.com/openssl/openssl/releases/download/openssl-$osslVer/openssl-$osslVer.tar.gz"
+               Out = 'C:\ossl-src.tar.gz'; Sha256 = $osslPins[$osslVer] },
+            @{ Url = "https://www.nasm.us/pub/nasm/releasebuilds/$nasmVer/win64/nasm-$nasmVer-win64.zip"
+               Out = 'C:\nasm.zip'; Sha256 = '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6' }
+        )
+        foreach ($d in $downloads) {
+            Invoke-WithRetry -What "download of $($d.Url)" -Action {
+                Invoke-WebRequest -UseBasicParsing -Uri $d.Url -OutFile $d.Out
             }
-            return $null
-        }
-        $roots = @("$env:ProgramFiles\OpenSSL", "$env:ProgramFiles\OpenSSL-Win64", 'C:\OpenSSL-Win64')
-        $ossl = Find-Crypto $roots
-        if (-not $ossl) {
-            Invoke-WithRetry -What 'choco install openssl' -Action {
-                choco install openssl -y --no-progress
-                if ($LASTEXITCODE -ne 0) { throw "choco install openssl exited with $LASTEXITCODE" }
+            $h = (Get-FileHash $d.Out -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($h -ne $d.Sha256) {
+                Write-Error "$($d.Url) SHA-256 mismatch: expected $($d.Sha256) got $h"
+                exit 1
             }
-            $ossl = Find-Crypto $roots
         }
-        if (-not $ossl) {
-            Write-Error "no OpenSSL with an x64 libcrypto.lib found (tried: $($roots -join ', '))"
-            exit 1
-        }
-        $cryptoDll = "$($ossl.Root)\bin\libcrypto-3-x64.dll"
-        if (-not (Test-Path $cryptoDll)) {
-            Write-Error "libcrypto-3-x64.dll not found under $($ossl.Root)\bin; tss2-esys.dll would not load at runtime"
-            exit 1
-        }
-        $sslLib = Join-Path (Split-Path $ossl.Lib) 'libssl.lib'
-        if (-not (Test-Path $sslLib)) {
-            Write-Error "libssl.lib not found next to $($ossl.Lib); tpm2-tss 4.1.4+ links it"
-            exit 1
-        }
-        $libDirs = @('C:\ossl\lib', 'C:\ossl\lib\VC\x64\MD')
-        New-Item -ItemType Directory -Force -Path ($libDirs + 'C:\ossl\bin') | Out-Null
-        Copy-Item -Recurse -Force "$($ossl.Root)\include" 'C:\ossl\include'
-        foreach ($d in $libDirs) {
-            Copy-Item $ossl.Lib "$d\libcrypto.lib"
-            Copy-Item $sslLib "$d\libssl.lib"
-        }
-        Copy-Item $cryptoDll 'C:\ossl\bin\'
-        Write-Host "==> OpenSSL normalised from $($ossl.Root) into C:\ossl"
+        Expand-Archive 'C:\nasm.zip' -DestinationPath 'C:\nasm'
+        New-Item -ItemType Directory -Force -Path 'C:\ossl-src' | Out-Null
+        # Windows' own bsdtar: a GNU tar from Git reads "C:" as a host.
+        & "$env:SystemRoot\System32\tar.exe" -xzf 'C:\ossl-src.tar.gz' -C 'C:\ossl-src'
+        if ($LASTEXITCODE -ne 0) { Write-Error "extracting the OpenSSL tarball failed"; exit 1 }
+        $osslSrc = "C:\ossl-src\openssl-$osslVer"
 
-        # Keep the license texts where the release packaging step can
-        # pick them up: tpm2-tss is BSD-2-Clause (LICENSE in the source
-        # snapshot), OpenSSL 3 is Apache-2.0. If the OpenSSL install
-        # carries no license file, reproduce the Apache-2.0 text from
-        # the repo's own LICENSE (same license) with a provenance line.
-        $lic = @("$($ossl.Root)\license.txt", "$($ossl.Root)\LICENSE.txt", "$($ossl.Root)\LICENSE") |
-            Where-Object { Test-Path $_ } | Select-Object -First 1
-        if ($lic) {
-            Copy-Item $lic 'C:\ossl\LICENSE-OPENSSL.txt'
-        } else {
-            $hdr = "OpenSSL 3 is distributed under the Apache License 2.0, reproduced below.`r`nSource: https://github.com/openssl/openssl`r`n`r`n"
-            Set-Content 'C:\ossl\LICENSE-OPENSSL.txt' ($hdr + (Get-Content LICENSE -Raw))
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        $vcvars = "$vs\VC\Auxiliary\Build\vcvars64.bat"
+        if (-not (Test-Path $vcvars)) { Write-Error "vcvars64.bat not found (looked for $vcvars)"; exit 1 }
+        # OpenSSL needs a native Windows perl; Git's MSYS one is refused.
+        $perl = @('C:\Strawberry\perl\bin\perl.exe', (Get-Command perl -ErrorAction SilentlyContinue).Source) |
+            Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+        if (-not $perl) { Write-Error "no perl found; OpenSSL's Configure needs one"; exit 1 }
+
+        # No --prefix: the default directories are compiled into the DLL
+        # (OPENSSLDIR, MODULESDIR) and must stay under Program Files,
+        # where only administrators can write. Nothing is installed
+        # there; the files are copied out of the build tree below.
+        # In a .cmd so that vcvars64 does not leak into later steps.
+        Set-Content 'C:\ossl-src\build.cmd' @(
+            '@echo off',
+            "call `"$vcvars`" || exit /b 1",
+            "set `"PATH=C:\nasm\nasm-$nasmVer;%PATH%`"",
+            "cd /d `"$osslSrc`" || exit /b 1",
+            "`"$perl`" Configure VC-WIN64A no-tests no-apps no-docs || exit /b 1",
+            'nmake /nologo /S build_libs || exit /b 1'
+        )
+        Write-Host "==> building OpenSSL $osslVer with $vcvars"
+        cmd /d /c 'C:\ossl-src\build.cmd'
+        if ($LASTEXITCODE -ne 0) { Write-Error "OpenSSL $osslVer build failed with exit code $LASTEXITCODE"; exit 1 }
+
+        $libDirs = @('C:\ossl\lib', 'C:\ossl\lib\VC\x64\MD')
+        New-Item -ItemType Directory -Force -Path ($libDirs + 'C:\ossl\bin' + 'C:\ossl\include') | Out-Null
+        Copy-Item -Recurse -Force "$osslSrc\include\openssl" 'C:\ossl\include\openssl'
+        foreach ($d in $libDirs) {
+            Copy-Item "$osslSrc\libcrypto.lib" $d
+            Copy-Item "$osslSrc\libssl.lib" $d
         }
+        Copy-Item "$osslSrc\libcrypto-3-x64.dll" 'C:\ossl\bin\'
+        Copy-Item "$osslSrc\LICENSE.txt" 'C:\ossl\LICENSE-OPENSSL.txt'
+        $vi = (Get-Item 'C:\ossl\bin\libcrypto-3-x64.dll').VersionInfo
+        $got = "$($vi.FileMajorPart).$($vi.FileMinorPart).$($vi.FileBuildPart)"
+        if ($got -ne $osslVer) { Write-Error "built libcrypto-3-x64.dll is $got, expected $osslVer"; exit 1 }
+        Write-Host "==> OpenSSL $got staged in C:\ossl"
 
         # tpm2-tss's VS solution hardcodes the OpenSSL location in a
         # props file (C:\OpenSSL-v11-Win64 up to 4.1.3, C:\OpenSSL-v35-Win64

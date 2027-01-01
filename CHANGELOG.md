@@ -14,6 +14,49 @@ canonical record.
 
 ---
 
+## [v0.7.2] - Unreleased
+
+Security update of bundled components. **Windows users who installed
+LUKSbox with `setup.exe`, or who have any WinFsp older than 2.2, should
+update**: WinFsp is a kernel driver, and the version bundled until now
+lets a local user gain SYSTEM rights. No vault, header, keyslot or sync
+bundle format changes, and no LUKSbox code changes.
+
+### Security
+
+- **Windows: WinFsp 2.2.26323 instead of 2.0.23075.** It fixes
+  CVE-2026-3006 and CVE-2026-7162 (local privilege escalation),
+  CVE-2026-138262 (kernel out-of-bounds write) and others listed in the
+  [WinFsp changelog](https://github.com/winfsp/winfsp/blob/v2.2/Changelog.md),
+  and is newer than the versions affected by CVE-2026-93689 (crash by a
+  local user). Affected: every `setup.exe` up to v0.7.1. The portable
+  `.zip` and the bare `.msi` do not install the driver; if you installed
+  WinFsp yourself, update it from <https://winfsp.dev/rel/>.
+- **Windows: `setup.exe` now upgrades an older WinFsp.** It used to skip
+  WinFsp whenever any version was installed, so updating LUKSbox would
+  have left the vulnerable driver in place. A newer WinFsp is left alone.
+  Windows may ask for a restart if a volume is mounted during the update.
+- **Windows: OpenSSL 3.5.10 LTS instead of 3.6.5** in the TPM keyslot
+  backend (`libcrypto-3-x64.dll`). The 3.6 branch has been out of support
+  since 2026-11-01. Release builds took whatever OpenSSL the build
+  machine had; it is now built from the official source, pinned by
+  SHA-256.
+- **Linux: zbus 5.19.3 and zvariant 5.15.2** (RUSTSEC-2026-0740, -0752
+  and -0741, denial of service by another local program over D-Bus).
+  v0.7.1 shipped zbus 5.19.1 and zvariant 5.15.1. LUKSbox offers no D-Bus
+  service, which is what RUSTSEC-2026-0752 needs.
+
+### Changed
+
+- **The weekly check of bundled libraries covers Windows and macOS.** It
+  only looked at the static Linux build, and `cargo audit` does not see
+  WinFsp or OpenSSL. The Windows `.zip` and the macOS portable tarballs
+  now contain a `components.tsv` with the versions they ship, and
+  `scripts/check_static_deps.py` also checks WinFsp and, for OpenSSL,
+  the project's own advisories and end-of-support dates.
+- **CI runs the Windows mount tests on the WinFsp version the release
+  ships**, installed by one pinned and verified step for both.
+
 ## [v0.7.1] - 2026-12-29
 
 First stable release of the v0.7 line. There is no stable v0.7.0: this
@@ -72,8 +115,7 @@ entries:
   zlib and musl packages.
 - **Rust dependencies with security advisories**: serde_json 1.0.157
   (RUSTSEC-2026-0649, -0650, -0659), url 2.5.9 (RUSTSEC-2026-0592),
-  zbus 5.19.2 (RUSTSEC-2026-0724, -0740) and zvariant 5.15.2
-  (RUSTSEC-2026-0741). rustix 1.1.7 fixes an unsoundness
+  and zbus 5.19.1 (RUSTSEC-2026-0724). rustix 1.1.7 fixes an unsoundness
   (RUSTSEC-2026-0486), and three yanked crates are replaced.
 - **CI and release: the Windows TPM build failed to link** (LNK1181,
   `tss2-sys.lib`) when it restored a cache. The step that drops the

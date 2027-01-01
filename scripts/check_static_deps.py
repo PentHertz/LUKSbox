@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Penthertz <https://penthertz.com> (https://x.com/PentHertz)
-"""Check the C libraries bundled into the static FIDO2 + TPM luksbox build
-for known vulnerabilities (GitHub #34).
+"""Check the C libraries bundled into the static FIDO2 + TPM luksbox build,
+the Windows builds and the macOS builds for known vulnerabilities
+(GitHub #34).
 
 Usage: check_static_deps.py <components.tsv> [<reviewed.txt>]
 
-components.tsv is written by scripts/static_fido2_tpm_alpine.sh into the
-tarball's licenses/ directory: one `name<TAB>version<TAB>source` line per
-library, where source is `alpine:<branch>` or `github:<owner>/<repo>`.
+components.tsv has one `name<TAB>version<TAB>source` line per library, where
+source is `alpine:<branch>`, `github:<owner>/<repo>` or
+`openssl:release-metadata` (an OpenSSL that is not a distro package). It is
+written by scripts/static_fido2_tpm_alpine.sh (into the tarball's licenses/
+directory), by release.yml's Windows staging step (root of the .zip) and by
+scripts/macos_components.sh (root of the portable tarball).
 
 Fails (exit 1) when:
   - OSV lists a vulnerability for an Alpine package at that exact version
     (OpenSSL, zlib, musl; OSV tracks Alpine's own security fixes);
+  - OpenSSL's own release metadata lists a vulnerability for that version that
+    is not in reviewed.txt, or says the branch is out of support (advisories
+    stop naming such a branch, so "no known CVE" means nothing for it);
   - NVD lists a CVE whose affected range for a pinned library includes the
     pinned version, or a CVE naming the library that NVD has not analysed
     yet and that is not listed in reviewed.txt (default:
@@ -29,10 +36,14 @@ Standard library only. GITHUB_TOKEN or GH_TOKEN raises the GitHub API rate
 limit; NVD_API_KEY is optional (without it NVD allows 5 requests / 30 s).
 """
 
+import calendar
+import datetime
+import io
 import json
 import os
 import re
 import sys
+import tarfile
 import time
 import urllib.error
 import urllib.parse
@@ -48,7 +59,9 @@ NVD = {
         ["tpm2-tss", "TPM2 Software Stack"],
         ["tpm2-tss", "tpm2_tss", "tpm2_software_stack"],
     ),
+    "winfsp": (["winfsp"], ["winfsp"]),
 }
+OPENSSL_METADATA = "https://codeload.github.com/openssl/release-metadata/tar.gz/refs/heads/main"
 # Release-note wording that counts as a security fix: advisories, and the
 # memory-safety / race fixes that parsers like libcbor ship without one.
 SECURITY_NOTES = re.compile(
@@ -63,12 +76,12 @@ def vkey(version):
     return tuple(int(x) for x in re.findall(r"\d+", version))
 
 
-def fetch(url, data=None, headers=None):
+def fetch(url, data=None, headers=None, parse=json.load):
     req = urllib.request.Request(url, data=data, headers=headers or {})
     for attempt in range(4):
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
-                return json.load(resp)
+                return parse(resp)
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
@@ -100,6 +113,79 @@ def check_alpine(name, version, branch, problems):
     if vulns:
         problems.append(f"{name} {version} (Alpine {branch}): {', '.join(vulns)}")
     print(f"  OSV Alpine:{branch} {name} {version}: {len(vulns)} known")
+
+
+def openssl_metadata():
+    """OpenSSL's support dates per branch, and its CVE records."""
+    blob = fetch(OPENSSL_METADATA, parse=lambda resp: resp.read())
+    if blob is None:
+        raise RuntimeError(f"{OPENSSL_METADATA} not found")
+    branches, cves = None, []
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+        for member in tar:
+            path = member.name.split("/", 1)[-1]
+            if path == "data.json":
+                branches = json.load(tar.extractfile(member))
+            elif re.fullmatch(r"secjson/CVE-[\d-]+\.json", path):
+                cves.append(json.load(tar.extractfile(member)))
+    if not branches or not cves:
+        raise RuntimeError("OpenSSL release-metadata has a new layout; update this script")
+    return branches, cves
+
+
+def end_of_support(text):
+    """"08 Apr 2030" or "Apr 2032" (then the end of that month)."""
+    try:
+        return datetime.datetime.strptime(text, "%d %b %Y").date()
+    except ValueError:
+        d = datetime.datetime.strptime(text, "%b %Y").date()
+        return d.replace(day=calendar.monthrange(d.year, d.month)[1])
+
+
+def openssl_affected(entry, version):
+    """Does one CVE record version range cover `version` (3.x or later)?"""
+    if entry.get("status") != "affected":
+        return False
+    v, start = vkey(version), vkey(entry["version"])
+    if "lessThan" in entry:
+        return start <= v < vkey(entry["lessThan"])
+    if "lessThanOrEqual" in entry:
+        return start <= v <= vkey(entry["lessThanOrEqual"])
+    return v == start
+
+
+def check_openssl(version, metadata, reviewed, problems, warnings, today=None):
+    branches, cves = metadata
+    branch = ".".join(version.split(".")[:2])
+    today = today or datetime.date.today()
+    if branch not in branches:
+        problems.append(f"openssl {version}: branch {branch} is not in OpenSSL's release metadata")
+    elif end_of_support(branches[branch]["eol"]) < today:
+        problems.append(
+            f"openssl {version}: branch {branch} is out of support since {branches[branch]['eol']}"
+        )
+    hits = sorted(
+        cve["cveMetadata"]["cveId"]
+        for cve in cves
+        if any(
+            openssl_affected(entry, version)
+            for product in cve["containers"]["cna"].get("affected", [])
+            for entry in product.get("versions", [])
+        )
+    )
+    for cve_id in hits:
+        if cve_id not in reviewed:
+            problems.append(f"openssl {version}: {cve_id}")
+    # Reviewed CVEs do not fail the check, so say when a fixed release is out.
+    for r in github("/repos/openssl/openssl/releases?per_page=50") or []:
+        tag = r["tag_name"]
+        if (
+            not r.get("prerelease")
+            and tag.startswith(f"openssl-{branch}.")
+            and vkey(tag) > vkey(version)
+        ):
+            warnings.append(f"openssl: upstream {tag} is newer than the bundled {version}")
+    print(f"  OpenSSL release-metadata {version}: {len(hits)} known")
 
 
 def affects(match, version):
@@ -189,6 +275,7 @@ def main():
                 reviewed.add(line.split()[0])
 
     problems, warnings = [], []
+    openssl = None
     for line in components.read_text().splitlines():
         if not line.strip():
             continue
@@ -200,6 +287,9 @@ def main():
         elif kind == "github":
             check_nvd(name, version, reviewed, problems)
             check_upstream(name, version, where, problems, warnings)
+        elif kind == "openssl":
+            openssl = openssl or openssl_metadata()
+            check_openssl(version, openssl, reviewed, problems, warnings)
         else:
             problems.append(f"{name}: unknown source {source!r}")
 

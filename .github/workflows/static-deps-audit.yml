@@ -1,9 +1,13 @@
-# Weekly re-check of the C libraries bundled into the latest released
-# static FIDO2 + TPM build (GitHub #34). The release workflow checks them
-# before publishing; this catches vulnerabilities disclosed afterwards.
-# Those libraries do not get distro security updates, so a failure here
-# means a LUKSbox release with bumped pins is due (see
-# scripts/static_fido2_tpm_alpine.sh).
+# Weekly re-check of the third-party libraries bundled into the latest
+# release: the static FIDO2 + TPM Linux build (GitHub #34), the Windows
+# builds (WinFsp, including its kernel driver, OpenSSL, tpm2-tss) and the
+# macOS builds (libfido2, libcbor, OpenSSL). The release workflow checks
+# the static build before publishing; this catches vulnerabilities
+# disclosed afterwards. Those libraries do not get distro security
+# updates and cargo audit does not see them, so a failure here means a
+# LUKSbox release with bumped pins is due: scripts/static_fido2_tpm_alpine.sh,
+# .github/actions/install-winfsp, .github/actions/stage-tpm2-tss (macOS
+# takes Homebrew's current versions).
 name: static-deps-audit
 
 on:
@@ -16,7 +20,23 @@ permissions:
 
 jobs:
   audit:
+    name: audit (${{ matrix.name }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      # One at a time: NVD limits anonymous requests.
+      max-parallel: 1
+      matrix:
+        include:
+          # Same versions in the aarch64 tarball; one is enough.
+          - name: linux-static
+            asset: luksbox-x86_64-unknown-linux-musl-fido2-tpm.tar.gz
+          - name: windows
+            asset: luksbox-x86_64-windows.zip
+          - name: macos-fuset
+            asset: luksbox-aarch64-macos-fuset-portable.tar.gz
+          - name: macos-macfuse
+            asset: luksbox-aarch64-macos-macfuse-portable.tar.gz
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -26,16 +46,27 @@ jobs:
         id: fetch
         env:
           GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ matrix.asset }}
         run: |
           set -euo pipefail
-          # Same versions in the aarch64 tarball; one is enough.
-          asset=luksbox-x86_64-unknown-linux-musl-fido2-tpm.tar.gz
-          if ! gh release download --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir dl; then
-              echo "::notice::the latest release has no $asset; nothing to audit"
+          skip() {
+              echo "::warning::$1; nothing audited"
               echo "found=false" >> "$GITHUB_OUTPUT"
               exit 0
-          fi
-          tar -xzf "dl/$asset" -O --wildcards '*/licenses/components.tsv' > components.tsv
+          }
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --dir dl \
+              || skip "could not download $ASSET from the latest release"
+          case "$ASSET" in
+              *.zip) list="$(unzip -Z1 "dl/$ASSET")" ;;
+              *)     list="$(tar -tzf "dl/$ASSET")" ;;
+          esac
+          member="$(grep -E '(^|/)components\.tsv$' <<<"$list" | head -n1 || true)"
+          # Windows and macOS builds have one since v0.7.2.
+          [ -n "$member" ] || skip "$ASSET has no components.tsv"
+          case "$ASSET" in
+              *.zip) unzip -p "dl/$ASSET" "$member" | tr -d '\r' > components.tsv ;;
+              *)     tar -xzf "dl/$ASSET" -O "$member" > components.tsv ;;
+          esac
           cat components.tsv
           echo "found=true" >> "$GITHUB_OUTPUT"
 

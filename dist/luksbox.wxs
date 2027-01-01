@@ -78,7 +78,7 @@
                             Type="raw" />
         </Property>
         <Launch Condition="Installed OR WINFSPINSTALLDIR"
-                Message="LUKSbox requires WinFsp 2.x to be installed first (it provides winfsp-x64.dll for the mount subcommand). Download from https://winfsp.dev/rel/ and run the WinFsp MSI, then re-run this installer." />
+                Message="LUKSbox requires WinFsp 2.2 or later to be installed first (it provides winfsp-x64.dll for the mount subcommand). Download from https://winfsp.dev/rel/ and run the WinFsp MSI, then re-run this installer." />
 
         <!-- Single feature, the user has nothing to choose, all-or-nothing. -->
         <Feature Id="Main" Title="LUKSbox" Level="1">

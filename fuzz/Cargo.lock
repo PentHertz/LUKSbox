@@ -1130,7 +1130,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "luksbox-core"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1153,7 +1153,7 @@ dependencies = [
 
 [[package]]
 name = "luksbox-fido2"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "aes",
  "bindgen",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "luksbox-format"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "chacha20",
  "fs2",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "luksbox-merge"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "luksbox-vfs",
  "sha2",
@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "luksbox-mount"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "ctrlc",
  "fuser",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "luksbox-pq"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1252,7 +1252,7 @@ dependencies = [
 
 [[package]]
 name = "luksbox-sep"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "rand_core 0.6.4",
  "thiserror 2.0.18",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "luksbox-sync"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "fs2",
  "hkdf 0.12.4",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "luksbox-vfs"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "luksbox-core",
  "luksbox-format",
@@ -2576,9 +2576,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.2"
+version = "5.19.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
+checksum = "02fe17943936ef422f1e867126531aff27e0380c0d7e4485deb083601536085b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -2611,9 +2611,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.2"
+version = "5.19.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
+checksum = "3d49a8f2c32a21402df58d0ac294716baf057c957baddef07664074211a2c7cf"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",

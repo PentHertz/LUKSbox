@@ -55,7 +55,7 @@ binaries.
 | `clang` | any modern | bindgen needs libclang for header parsing |
 | `libfuse3-dev` | Linux | for FUSE3 mount layer |
 | `macfuse` (macOS) | 4+ | for the mount layer |
-| WinFsp 2.x (Windows) | runtime + dev headers | for the Windows mount layer |
+| WinFsp 2.2 or later (Windows) | runtime + dev headers | for the Windows mount layer |
 | `cargo-audit` | latest | `cargo install cargo-audit` |
 | `cargo-fuzz` | latest | `cargo install cargo-fuzz` |
 | `cargo-afl` | 0.15 (pinned) | `cargo install --locked --version 0.15 afl` |

@@ -674,7 +674,13 @@ jobs:
           # the MSI. Fuse is linux/macos-only.
           echo "LUKSBOX_FEATURES=bundled-tpm,winfsp" >> "$GITHUB_ENV"
 
-      - name: Windows deps (WinFsp)
+      - name: Windows deps (WinFsp SDK + driver)
+        # Pinned in that action, which also verifies the MSI and exports
+        # the WINFSP_* variables used by the packaging steps below.
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/install-winfsp
+
+      - name: Windows deps (ImageMagick)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -685,22 +691,6 @@ jobs:
           # AND the non-elevated USB FIDO2 access problem in one
           # stroke.
 
-          # WinFsp SDK + driver via Chocolatey (preinstalled on
-          # windows-latest). winfsp_wrs_sys's build.rs reads the
-          # standard registry entry / Program Files install path
-          # that this drops. Fall back to a direct MSI download if
-          # choco's package gets delisted or the install fails.
-          $ErrorActionPreference = 'Continue'
-          choco install winfsp --version=2.0.23075 -y --no-progress  # R15-J3: pinned
-          if (-not (Test-Path "C:\Program Files (x86)\WinFsp\inc\winfsp\winfsp.h") -and
-              -not (Test-Path "C:\Program Files\WinFsp\inc\winfsp\winfsp.h")) {
-              Write-Host "==> choco install didn't drop WinFsp SDK, falling back to direct MSI"
-              $msi = "$env:RUNNER_TEMP\winfsp.msi"
-              Invoke-WebRequest `
-                  -Uri "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi" `
-                  -OutFile $msi
-              Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait
-          }
           # ImageMagick for scripts/build_icons.sh. Preinstalled on
           # windows-latest, but we install defensively in case GitHub
           # ever drops it from the runner image.
@@ -1739,6 +1729,14 @@ jobs:
 
               xattr -dr com.apple.quarantine luksbox-<ver>-aarch64-macos-portable
           EOF
+          # Machine-readable list of the bundled libraries, for
+          # scripts/check_static_deps.py (re-run weekly on the latest
+          # release). Homebrew provides whatever is current at build time,
+          # so read the versions from the dylibs themselves. libfido2 and
+          # the FUSE provider can pull in different OpenSSL branches.
+          bash scripts/macos_components.sh "portable-root/$PORTABLE/Frameworks" \
+              > "portable-root/$PORTABLE/components.tsv"
+          cat "portable-root/$PORTABLE/components.tsv"
           tar -C portable-root -czf "${PORTABLE}.tar.gz" "$PORTABLE"
           ls -lh "${PORTABLE}.tar.gz"
           # Surface the path for the upload step.
@@ -1898,6 +1896,24 @@ jobs:
           Copy-Item 'C:\ossl\LICENSE-OPENSSL.txt' 'staging\LICENSE-OPENSSL.txt'
           Write-Host "==> bundled TPM DLL closure from $tssBin"
 
+          # Machine-readable list for scripts/check_static_deps.py, which
+          # static-deps-audit.yml re-runs weekly on the latest release.
+          # Versions are read from the files being shipped. The WinFsp
+          # one also stands for the MSI embedded in LUKSboxSetup.exe:
+          # both come from .github/actions/install-winfsp.
+          function Get-DllVersion([string]$path) {
+              $v = (Get-Item $path).VersionInfo
+              if ($v.FileMajorPart -eq 0) { throw "no version resource in $path" }
+              "$($v.FileMajorPart).$($v.FileMinorPart).$($v.FileBuildPart)"
+          }
+          $tssVersion = (Get-Content "$env:TPM2_TSS_SOURCE_PATH\VERSION" -Raw).Trim()
+          Set-Content staging\components.tsv @(
+              "winfsp`t$(Get-DllVersion staging\winfsp-x64.dll)`tgithub:winfsp/winfsp",
+              "openssl`t$(Get-DllVersion staging\libcrypto-3-x64.dll)`topenssl:release-metadata",
+              "tpm2-tss`t$tssVersion`tgithub:tpm2-software/tpm2-tss"
+          )
+          Get-Content staging\components.tsv
+
           # Required files - the MSI hard-references them via the WiX
           # ComponentGroup, so a missing one in the repo would surface
           # as a cryptic WIX0103 several steps later. Fail loudly here
@@ -1935,8 +1951,9 @@ jobs:
             'machine without the WinFsp MSI installed. However, the',
             '`mount` subcommand needs the WinFsp KERNEL DRIVER, which',
             'only the official WinFsp installer provides. Install',
-            'WinFsp 2.x from https://winfsp.dev/rel/ if you want to',
-            'use `luksbox mount`.',
+            'WinFsp 2.2 or later from https://winfsp.dev/rel/ if you',
+            'want to use `luksbox mount`. Older versions have known',
+            'vulnerabilities: update them.',
             '',
             'Every other subcommand (create, open, ls, add, mkdir,',
             'rotate, ...) works without WinFsp; the bundled DLL only',
@@ -2089,8 +2106,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          # Pulled verbatim from the same WinFsp tag (v2.0) that the
-          # Burn bundle install-time chains. Staged into staging/ so
+          # Pulled verbatim from the same WinFsp tag that the Burn
+          # bundle install-time chains. Staged into staging/ so
           # BOTH artifacts pick it up:
           #   - the bare LUKSbox.msi installs it via LuksboxFiles
           #     (LUKSbox.exe links winfsp-x64.dll at runtime regardless
@@ -2098,7 +2115,7 @@ jobs:
           #     either install path);
           #   - the Burn bundle reuses the same MSI so the file lands
           #     under %ProgramFiles%\LUKSbox\LICENSE-WINFSP.txt.
-          $url = "https://raw.githubusercontent.com/winfsp/winfsp/v2.0/License.txt"
+          $url = "https://raw.githubusercontent.com/winfsp/winfsp/$env:WINFSP_TAG/License.txt"
           $dst = "staging\LICENSE-WINFSP.txt"
           Write-Host "==> fetching $url -> $dst"
           Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $dst
@@ -2251,76 +2268,6 @@ jobs:
           Move-Item -Force $signed.FullName "$env:MSI_PATH"
           Write-Host "==> replaced $env:MSI_PATH with the SignPath-signed MSI"
 
-      - name: Fetch + verify pinned WinFsp MSI (for the Burn bundle)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          # Pinned WinFsp version. Bump when WinFsp ships a new
-          # stable; CI's mount-integration tests also reference
-          # this exact version (search for "23075" in ci.yml +
-          # release.yml + scripts/setup_mingw_winfsp.sh and bump
-          # in lock-step). The two safety nets below catch
-          # tampering:
-          #   1. Authenticode signature check: WinFsp's MSI is
-          #      Authenticode-signed by Bill Zissimopoulos; we
-          #      reject anything not signed by that subject.
-          #   2. Optional SHA-256 pin: set WINFSP_MSI_SHA256 to
-          #      the known-good hash of this exact MSI to also
-          #      defense-in-depth against a compromised
-          #      Authenticode chain. Empty = signature check only.
-          WINFSP_VERSION:      "2.0.23075"
-          # R15-J3: pin recorded from the upstream release asset
-          # (sha256 of winfsp-2.0.23075.msi).
-          WINFSP_MSI_SHA256:   "6324dc81194a6a08f97b6aeca303cf5c2325c53ede153bae9fc4378f0838c101"
-        run: |
-          $msi = "$env:RUNNER_TEMP\winfsp-bundled.msi"
-          $url = "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-$env:WINFSP_VERSION.msi"
-          Write-Host "==> downloading $url"
-          Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $msi
-          if (-not (Test-Path $msi)) { throw "WinFsp MSI download failed" }
-          $size = (Get-Item $msi).Length
-          Write-Host "==> downloaded $size bytes"
-
-          # Defense 1: Authenticode signature check. Rejects
-          # anything not signed by the WinFsp publisher.
-          $sig = Get-AuthenticodeSignature -FilePath $msi
-          Write-Host "==> Authenticode status: $($sig.Status) ($($sig.StatusMessage))"
-          if ($sig.Status -ne 'Valid') {
-              throw "WinFsp MSI Authenticode invalid: $($sig.Status) - $($sig.StatusMessage)"
-          }
-          $subj = $sig.SignerCertificate.Subject
-          Write-Host "==> signer subject: $subj"
-          # WinFsp's MSI is Authenticode-signed by Bill Zissimopoulos's
-          # company NAVIMATICS LLC (Kirkland, WA) with an EV code-signing
-          # cert. The other names are kept as fallback in case a future
-          # WinFsp release rotates to a personal cert or a project-named
-          # cert. CN-only match is fine, the cert is also EV-checked
-          # implicitly via the Authenticode status above (a self-signed
-          # cert with the same CN would have Status != Valid).
-          # R15-J3: anchor on the CN so "contains WinFsp somewhere in the
-          # subject" can no longer satisfy the check.
-          if ($subj -notmatch '(^|, )CN=(NAVIMATICS LLC|Bill Zissimopoulos|WinFsp)(,|$)') {
-              throw "WinFsp MSI signed by unexpected party: $subj"
-          }
-
-          # Defense 2: optional SHA-256 pin. Skipped on first
-          # build (pin is empty); on subsequent builds the hash
-          # is pinned and any drift fails the workflow.
-          $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant()
-          Write-Host "==> downloaded SHA-256: $hash"
-          if ($env:WINFSP_MSI_SHA256) {
-              $pin = $env:WINFSP_MSI_SHA256.ToLowerInvariant()
-              if ($hash -ne $pin) {
-                  throw "WinFsp MSI hash mismatch. expected: $pin actual: $hash"
-              }
-              Write-Host "==> SHA-256 pin matches."
-          } else {
-              Write-Warning "WINFSP_MSI_SHA256 is empty; relying on Authenticode only. Pin '$hash' in release.yml to enable defense #2."
-          }
-
-          # Surface the path so the bundle build step can find it.
-          echo "WINFSP_MSI_PATH=$msi" | Out-File -FilePath $env:GITHUB_ENV -Append
-
       - name: Build Windows Burn bundle (LUKSboxSetup.exe)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -2344,6 +2291,7 @@ jobs:
               -d "StagingDir=staging" `
               -d "LuksboxMsiPath=$env:MSI_PATH" `
               -d "WinFspMsiPath=$env:WINFSP_MSI_PATH" `
+              -d "WinFspVersion=$env:WINFSP_VERSION" `
               -arch x64 `
               -o $bundleName
           Get-Item $bundleName | Format-List
@@ -3192,8 +3140,8 @@ jobs:
 
             **Windows (x86_64), recommended:** download
               `luksbox-${{ github.ref_name }}-x86_64-windows-setup.exe`,
-              double-click. The bootstrapper installs WinFsp 2.0.23075
-              (if not already present) AND LUKSbox in one wizard.
+              double-click. The bootstrapper installs WinFsp 2.2.26323
+              (or upgrades an older WinFsp) AND LUKSbox in one wizard.
               Unattended deploy: `LUKSboxSetup.exe /quiet`. To skip
               WinFsp (e.g., you manage it via Group Policy):
               `LUKSboxSetup.exe InstallWinFsp=0`. WinFsp is bundled
@@ -3202,7 +3150,7 @@ jobs:
 
             **Windows (x86_64), IT-admin / bare MSI:** download
               `luksbox-${{ github.ref_name }}-x86_64-windows.msi`. This
-              MSI does **not** include WinFsp; install WinFsp 2.x
+              MSI does **not** include WinFsp; install WinFsp 2.2+
               separately from <https://winfsp.dev/rel/> first
               (LUKSbox statically links `winfsp-x64.dll` and the MSI
               refuses to install without it). For unattended deploy

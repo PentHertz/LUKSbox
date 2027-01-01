@@ -28,6 +28,7 @@
             -d StagingDir=staging `
             -d LuksboxMsiPath=$env:MSI_PATH `
             -d WinFspMsiPath=$env:WINFSP_MSI_PATH `
+            -d WinFspVersion=$env:WINFSP_VERSION `
             -arch x64 `
             -o LUKSboxSetup.exe
 
@@ -101,6 +102,16 @@
             Result="exists"
             Variable="WinFspDllPresent"
             After="WinFspInstallDirValue" />
+        <!-- The version matters too: setups up to v0.7.1 skipped the
+             WinFsp package whenever any WinFsp was installed, which
+             would leave a vulnerable driver (2.0.23075:
+             CVE-2026-3006, CVE-2026-7162) in place for ever. -->
+        <util:FileSearch
+            Id="WinFspDllFileVersion"
+            Path="[WinFspInstallDir]bin\winfsp-x64.dll"
+            Result="version"
+            Variable="WinFspDllVersion"
+            After="WinFspDllOnDisk" />
 
         <!-- Optional opt-out for admins who want LUKSbox without
              WinFsp (e.g., they manage WinFsp via Group Policy).
@@ -130,7 +141,7 @@
              `hyperlinkLicense`). The sidebar variant adds a left-
              hand panel that surfaces the installer icon prominently
              and gives the chain progress screen more vertical room
-             to display BOTH "WinFsp 2.0.23075" AND "LUKSbox" rows
+             to display BOTH "WinFsp x.y.z" AND "LUKSbox" rows
              as the install proceeds. The previous `hyperlinkLicense`
              theme had a narrow window where the WinFsp install step
              flashed by quickly and users could miss it (the exact
@@ -156,10 +167,18 @@
         </BootstrapperApplication>
 
         <Chain>
-            <!-- WinFsp v2.0.23075 (pinned). Skipped only when
-                 BOTH the registry key AND the dll file are
-                 present (i.e., a real working WinFsp install),
-                 OR when the admin opted out via InstallWinFsp=0.
+            <!-- WinFsp, pinned in .github/actions/install-winfsp.
+                 Skipped only when a real working WinFsp install
+                 (registry key AND dll file) is NEWER than the
+                 bundled one, OR when the admin opted out via
+                 InstallWinFsp=0. An older WinFsp is upgraded in
+                 place (its MSI is a MajorUpgrade).
+
+                 Keep the comparison "not newer", i.e. true for the
+                 same version: when the condition is false, Burn
+                 plans the package ABSENT, so with the bundled MSI
+                 already installed it would be uninstalled by a
+                 repair or a second run of this setup.
 
                  Vital="yes" because the bundle's whole reason
                  for existing is "ship LUKSbox + a working
@@ -190,8 +209,8 @@
             <MsiPackage
                 Id="WinFspMsi"
                 SourceFile="$(var.WinFspMsiPath)"
-                DisplayName="WinFsp 2.0.23075 -- Windows kernel filesystem driver required for LUKSbox's 'Mount as volume' feature (skipped if already installed)"
-                InstallCondition="InstallWinFsp = 1 AND NOT (WinFspRegistryPresent AND WinFspDllPresent)"
+                DisplayName="WinFsp $(var.WinFspVersion) -- Windows kernel filesystem driver required for LUKSbox's 'Mount as volume' feature (skipped if a newer one is installed)"
+                InstallCondition="InstallWinFsp = 1 AND NOT (WinFspRegistryPresent AND WinFspDllPresent AND WinFspDllVersion &gt; v$(var.WinFspVersion).0)"
                 Vital="yes"
                 Cache="keep"
                 ForcePerMachine="yes" />
