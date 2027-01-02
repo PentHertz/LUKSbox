@@ -14,10 +14,7 @@ canonical record.
 
 ---
 
-## [v0.7.3] - 2027-01-02
-
-There is no v0.7.2 release: it was tagged, but one of its builds failed
-and nothing was published.
+## [v0.7.2] - 2027-01-02
 
 Security update of bundled components. **Windows users who installed
 LUKSbox with `setup.exe`, or who have any WinFsp older than 2.2, should
@@ -61,8 +58,7 @@ bundle format changes, and no LUKSbox code changes.
   ships**, installed by one pinned and verified step for both.
 - **Each release build has its own build cache.** Builds for different
   Linux distributions, and the two macOS variants, could reuse each
-  other's compiled dependencies. That broke the v0.7.2 build for Ubuntu
-  22.04 on ARM64.
+  other's compiled dependencies, which could break a build.
 
 ## [v0.7.1] - 2026-12-29
 
